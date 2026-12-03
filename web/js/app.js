@@ -381,10 +381,12 @@ function updateBadge() {
   const badge = $('faceBadge');
   const photo = activePhoto();
   if (!photo) {
+    badge.hidden = true;
     badge.dataset.state = 'loading';
     badge.textContent = 'AI 얼굴 인식 준비 중';
     return;
   }
+  badge.hidden = false;
   if (photo.detecting) {
     badge.dataset.state = 'loading';
     badge.textContent = state.detectorState === 'loading' && !state.detector.ready
@@ -413,6 +415,11 @@ function updateEmpty() {
   $('btnOriginal').disabled = !has;
   $('btnUndo').disabled = !has;
   $('btnRedo').disabled = !has;
+  for (const id of ['btnCopy', 'btnApplyAll', 'btnReset', 'btnSheetCopy', 'btnSheetAll', 'btnSheetReset']) {
+    const el = $(id);
+    if (el) el.disabled = !has;
+  }
+  updateClipboardButtons();
 }
 
 function updateMeta() {
@@ -595,7 +602,7 @@ function applyAll() {
 }
 
 function updateClipboardButtons() {
-  const enabled = !!state.clipboard;
+  const enabled = !!state.clipboard && state.photos.length > 0;
   for (const b of ['btnPaste', 'btnSheetPaste']) {
     const el = $(b);
     if (el) el.disabled = !enabled;

@@ -104,7 +104,7 @@ export class Controls {
     this._rows.clear();
     if (!photo) {
       const p = document.createElement('p');
-      p.className = 'noface-note';
+      p.className = 'note-plain';
       p.textContent = '사진을 불러오면 보정 항목이 나타납니다.';
       this.bodyEl.appendChild(p);
       return;
