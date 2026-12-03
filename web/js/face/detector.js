@@ -51,6 +51,7 @@ export class FaceDetector {
       } catch (err) {
         this.status = 'failed';
         this.error = err instanceof Error ? err.message : String(err);
+        this._loading = null; // allow a later retry (e.g. transient model fetch)
         throw err;
       }
       return this;
