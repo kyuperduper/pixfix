@@ -1,0 +1,15 @@
+# dependencies
+node_modules/
+.pkgs/
+package-lock.json
+
+# local scratch / test artifacts
+.tmp/
+*.log
+.probe/
+export-test.*
+export-mobile.*
+
+# OS
+.DS_Store
+Thumbs.db
