@@ -108,10 +108,41 @@ function analyzeImage(bitmap) {
 }
 
 /* --------------------------------------------------------------- images */
+function maxUploadTextureSide() {
+  try {
+    const gl = renderer?.gl;
+    if (gl) {
+      const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      if (Number.isFinite(limit) && limit >= 512) return Math.min(4096, limit);
+    }
+  } catch { /* ignore */ }
+  return 4096;
+}
+
+function normalizeToCanvas(source, srcW, srcH) {
+  const maxSide = maxUploadTextureSide();
+  const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, w, h);
+  return c;
+}
+
 async function loadImageBitmap(file) {
   if (typeof createImageBitmap === 'function') {
     try {
-      return await createImageBitmap(file);
+      const bmp = await createImageBitmap(file);
+      try {
+        return normalizeToCanvas(bmp, bmp.width, bmp.height);
+      } finally {
+        bmp.close?.();
+      }
     } catch (err) {
       // fall through to <img> decoding (e.g. SVG / older browsers)
     }
@@ -121,11 +152,7 @@ async function loadImageBitmap(file) {
     const img = new Image();
     img.src = url;
     await img.decode();
-    const c = document.createElement('canvas');
-    c.width = img.naturalWidth;
-    c.height = img.naturalHeight;
-    c.getContext('2d').drawImage(img, 0, 0);
-    return c;
+    return normalizeToCanvas(img, img.naturalWidth, img.naturalHeight);
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
@@ -268,6 +295,7 @@ function fitCanvas() {
   const scale = Math.min(availW / photo.width, availH / photo.height, 1);
   view.cssW = Math.max(32, Math.round(photo.width * scale));
   view.cssH = Math.max(18, Math.round(photo.height * scale));
+  canvas.style.aspectRatio = `${photo.width} / ${photo.height}`;
   canvas.style.width = `${view.cssW}px`;
   canvas.style.height = `${view.cssH}px`;
   canvas.classList.remove('hidden');
