@@ -1366,12 +1366,9 @@ function boot() {
     console.warn('AI model unavailable', state.detectorError);
     updateBadge();
   });
-  state.poseState = 'loading';
-  state.poseEstimator.init().then(() => { state.poseState = 'ready'; })
-    .catch((err) => { state.poseState = 'failed'; console.warn('pose model unavailable', err); });
-  state.segmentState = 'loading';
-  state.segmenter.init().then(() => { state.segmentState = 'ready'; })
-    .catch((err) => { state.segmentState = 'failed'; console.warn('segmenter model unavailable', err); });
+  // Pose and segmentation are heavier: they warm up with the first photo so the
+  // app becomes usable immediately (queueDetection awaits them before masking).
+
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {

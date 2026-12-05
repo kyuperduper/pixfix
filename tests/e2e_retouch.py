@@ -301,7 +301,7 @@ def wait_ready(page, timeout=60000):
     page.wait_for_selector("body[data-ready='1']", timeout=timeout)
 
 
-def wait_detection(page, timeout=180000):
+def wait_detection(page, timeout=300000):
     # wait for the upload to land as well: an empty list would otherwise pass
     page.wait_for_function(
         "() => { const s = window.__xynxpix.state;"
@@ -410,7 +410,7 @@ def desktop_suite(browser, base, external_requests):
     portraits = [os.path.join(ASSETS, "portrait_a.jpg"), os.path.join(ASSETS, "portrait_b.jpg")]
     landscape = os.path.join(ASSETS, "landscape.jpg")
     load_photos(page, portraits + [landscape])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=120000)
     wait_detection(page)
     st = page.evaluate(JS_STATE)
     check("사진 3장 로드 · 필름스트립 3개",
@@ -724,7 +724,7 @@ def mobile_suite(browser, base):
 
     section("16. Mobile per-person + spot controls")
     load_photos(page, [os.path.join(ASSETS, "group.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=120000)
     wait_detection(page)
     page.locator("#filmstrip .film-item").nth(1).click()
     page.wait_for_timeout(800)
@@ -808,7 +808,7 @@ def stage1_suite(browser, base):
 
     section("18. Stage 1 — wrinkle masks & crease lift")
     load_photos(page, [os.path.join(ASSETS, "portrait_b.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=120000)
     wait_detection(page)
     page.locator("#filmstrip .film-item").nth(1).click()
     page.wait_for_timeout(800)
@@ -864,7 +864,7 @@ def stage1_suite(browser, base):
 
     section("20. Stage 1 — per-person retouch (two faces)")
     load_photos(page, [os.path.join(ASSETS, "group.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=120000)
     wait_detection(page)
     page.locator("#filmstrip .film-item").last.click()
     page.wait_for_timeout(800)
@@ -997,7 +997,7 @@ def stage2_suite(browser, base, external_requests):
 
     section("22. Stage 2 — pose + person segmentation models (local)")
     load_photos(page, [os.path.join(ASSETS, "portrait_b.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 1", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 1", timeout=120000)
     wait_detection(page, timeout=300000)
     page.wait_for_timeout(700)
     st = page.evaluate(JS_STATE)
@@ -1078,7 +1078,7 @@ def stage2_suite(browser, base, external_requests):
 
     section("25. Glasses glare removal")
     load_photos(page, [os.path.join(ASSETS, "glare_portrait.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=120000)
     wait_detection(page, timeout=300000)
     page.locator("#filmstrip .film-item").nth(1).click()
     page.wait_for_timeout(800)
@@ -1102,7 +1102,7 @@ def stage2_suite(browser, base, external_requests):
 
     section("26. Background blur / dim / clean on a busy background")
     load_photos(page, [os.path.join(ASSETS, "busy_bg.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=120000)
     wait_detection(page, timeout=300000)
     page.locator("#filmstrip .film-item").nth(2).click()
     page.wait_for_timeout(800)
@@ -1186,7 +1186,7 @@ def stage2_suite(browser, base, external_requests):
 
     # a real full-body frame for shoulders / waist / limbs
     load_photos(page, [os.path.join(ASSETS, "fullbody.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 4", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 4", timeout=120000)
     wait_detection(page, timeout=300000)
     page.locator("#filmstrip .film-item").nth(3).click()
     page.wait_for_timeout(800)
@@ -1249,7 +1249,7 @@ def stage2_suite(browser, base, external_requests):
 
     section("30. Safe fallback without a pose (landscape)")
     load_photos(page, [os.path.join(ASSETS, "landscape.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 5", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 5", timeout=120000)
     wait_detection(page, timeout=300000)
     page.locator("#filmstrip .film-item").nth(4).click()
     page.wait_for_timeout(700)
@@ -1277,18 +1277,26 @@ def stage2_suite(browser, base, external_requests):
 
     section("31. Per-person makeup (group photo)")
     load_photos(page, [os.path.join(ASSETS, "group.jpg")])
-    page.wait_for_function("() => window.__xynxpix.state.photos.length === 6", timeout=30000)
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 6", timeout=120000)
     wait_detection(page, timeout=300000)
     page.locator("#filmstrip .film-item").nth(5).click()
-    page.wait_for_timeout(800)
+    page.wait_for_function(
+        """() => { const s = window.__xynxpix.state; const p = s.photos[5];
+            return s.activeId === p.id && p.faces && p.faces.length === 2; }""",
+        timeout=60000,
+    )
+    page.wait_for_timeout(500)
     page.click("#panelTabs .tab[data-tab='face']")
     page.wait_for_timeout(300)
     st = page.evaluate(JS_STATE)
     pg = next(x for x in st["photos"] if x["id"] == st["activeId"])
     check("단체 사진 얼굴 2명 · 인물 슬롯 2", pg["faces"] == 2 and len(pg["faceParams"]) == 2,
           f"faces={pg['faces']}")
-    lips1 = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
-    lips2_before = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 1))
+    faces_now = page.evaluate("() => { const s = window.__xynxpix.state; const p = s.photos.find(q => q.id === s.activeId); return {n: p.faces.length, count: p.faceCount, id: p.id, active: s.activeId}; }")
+    pts1 = page.evaluate(JS_LIPS, 0)
+    pts2 = page.evaluate(JS_LIPS, 1)
+    lips1 = page.evaluate(JS_SAMPLE_STATS, pts1)
+    lips2_before = page.evaluate(JS_SAMPLE_STATS, pts2)
     page.locator("#panelBody [data-face-select='1']").first.click()
     page.wait_for_timeout(300)
     page.locator("#panelBody [data-choice-key='lipColor'][data-choice-value='3']").first.scroll_into_view_if_needed()
@@ -1298,7 +1306,7 @@ def stage2_suite(browser, base, external_requests):
     lips2_after = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 1))
     lips1_after = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
     check("인물 2에만 립 메이크업 적용", lips2_after["r"] - lips2_before["r"] > 5,
-          f"person2 R {lips2_before['r']:.1f} → {lips2_after['r']:.1f}")
+          f"person2 R {lips2_before['r']:.1f} → {lips2_after['r']:.1f} (pts {len(pts2)}, faces {faces_now})")
     check("인물 1 입술은 그대로", abs(lips1_after["r"] - lips1["r"]) < 1.5,
           f"person1 R {lips1['r']:.1f} → {lips1_after['r']:.1f}")
     check("인물별 값 저장", page.evaluate(
