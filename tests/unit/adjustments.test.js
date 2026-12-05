@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEFAULT_PARAMS, PARAM_KEYS, ALL_SLIDERS, SLIDER_GROUPS, GRADE_KEYS, FACE_KEYS,
+  DEFAULT_PARAMS, PARAM_KEYS, ALL_SLIDERS, SLIDER_GROUPS, GRADE_KEYS, FACE_KEYS, PARAM_META,
   defaultParams, normalizeParams, clampValue, serializeParams, deserializeParams,
   paramsEqual, changedCount, isNeutral, describeParams, SERIAL_PREFIX,
+  pickFaceParams, pickGradeParams, mergeFaceParams,
 } from '../../web/js/core/adjustments.js';
 
 test('every slider has valid metadata and a default inside its range', () => {
@@ -87,6 +88,43 @@ test('changedCount / paramsEqual / describeParams', () => {
   assert.ok(!paramsEqual(p, defaultParams()));
   assert.match(describeParams(p), /노출 \+10/);
   assert.equal(describeParams(defaultParams()), '변경 없음');
+});
+
+test('stage-1 retouch sliders exist with neutral defaults', () => {
+  const stage1 = ['blemishRemove', 'nasolabial', 'eyeWrinkles', 'neckWrinkles', 'doubleChin'];
+  for (const key of stage1) {
+    assert.ok(PARAM_KEYS.includes(key), `missing ${key}`);
+    assert.ok(FACE_KEYS.includes(key), `${key} must be a per-person face key`);
+    assert.equal(DEFAULT_PARAMS[key], 0, `${key} should default to 0`);
+    assert.equal(PARAM_META[key].max, 100);
+    assert.equal(PARAM_META[key].min, 0);
+  }
+  const wrinkle = SLIDER_GROUPS.find((g) => g.id === 'wrinkle');
+  assert.ok(wrinkle, 'wrinkle group exists');
+  assert.deepEqual(wrinkle.sliders.map((s) => s.key), ['nasolabial', 'eyeWrinkles', 'neckWrinkles']);
+  assert.ok(SLIDER_GROUPS.find((g) => g.id === 'shape').sliders.some((s) => s.key === 'doubleChin'));
+  assert.ok(SLIDER_GROUPS.find((g) => g.id === 'skin').sliders.some((s) => s.key === 'blemishRemove'));
+  assert.equal(GRADE_KEYS.length, 10, 'grade keys are unchanged');
+});
+
+test('face and grade subsets split a parameter set without loss', () => {
+  const params = normalizeParams({ exposure: 22, temperature: -8, skinSmooth: 60, nasolabial: 35, doubleChin: 12 });
+  const face = pickFaceParams(params);
+  const grade = pickGradeParams(params);
+  assert.equal(face.skinSmooth, 60);
+  assert.equal(face.nasolabial, 35);
+  assert.equal(face.exposure, undefined);
+  assert.equal(grade.exposure, 22);
+  assert.equal(grade.temperature, -8);
+  assert.equal(grade.skinSmooth, undefined);
+  assert.deepEqual(Object.keys(face).sort(), FACE_KEYS.slice().sort());
+  assert.deepEqual(Object.keys(grade).sort(), GRADE_KEYS.slice().sort());
+
+  const merged = mergeFaceParams(params, { skinSmooth: 5, neckWrinkles: 44 });
+  assert.equal(merged.exposure, 22, 'grade survives a person switch');
+  assert.equal(merged.skinSmooth, 5);
+  assert.equal(merged.neckWrinkles, 44);
+  assert.equal(merged.nasolabial, 35, 'values not in the person set keep the base');
 });
 
 test('slider groups cover face and grade tabs exactly once', () => {

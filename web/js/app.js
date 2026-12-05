@@ -1,13 +1,18 @@
 /**
  * XynxPix — app shell: photo pipeline, render loop, UI wiring, export.
+ *
+ * Retouching model: global grade values live in `photo.params` together with
+ * the selected person's face values; `photo.faceParams` holds one face-value set
+ * per detected person, so each person can be retouched independently.
+ * Manual spot healing lives in `photo.spots` and is baked into `photo.healCanvas`.
  */
-import { XynxPixRenderer, buildUniforms } from './gl/renderer.js';
+import { XynxPixRenderer, buildUniforms, buildFaceUniforms } from './gl/renderer.js';
 import { buildWarpSplats, buildWarpMesh } from './core/warp.js';
 import {
   normalizeParams, defaultParams, DEFAULT_PARAMS, PARAM_META, SLIDER_GROUPS,
-  changedCount,
+  changedCount, FACE_KEYS, pickFaceParams, mergeFaceParams,
 } from './core/adjustments.js';
-import { History } from './core/history.js';
+import { createDocumentHistory } from './core/history.js';
 import {
   createPhoto, copySettings, pasteSettings, applyToAll, nextPhotoId,
 } from './core/project.js';
@@ -15,10 +20,19 @@ import { resolvePreset, getPreset } from './core/presets.js';
 import { FaceDetector, sortFacesByArea } from './face/detector.js';
 import { renderMaskCanvas, blankMaskCanvas } from './face/masks.js';
 import { Controls } from './ui/controls.js';
+import { snapshotDocument, normalizeDocument } from './core/doc_state.js';
+import {
+  faceSlots, normalizeFaceParamsList, createFaceParamsList, switchActiveFace,
+  hitTestFace, faceBounds, faceChangedCount, totalFaceChanges,
+} from './core/face_state.js';
+import {
+  buildHealedCanvas, normalizeSpot, DEFAULT_SPOT_RADIUS, MIN_SPOT_RADIUS, MAX_SPOT_RADIUS,
+} from './core/heal.js';
 
 const $ = (id) => document.getElementById(id);
 
-const WARP_KEYS = ['jawline', 'faceWidth', 'eyeSize', 'noseWidth', 'smile', 'forehead'];
+const WARP_KEYS = ['jawline', 'faceWidth', 'eyeSize', 'noseWidth', 'smile', 'forehead', 'doubleChin'];
+const FACE_KEY_SET = new Set(FACE_KEYS);
 
 const state = {
   photos: [],
@@ -27,6 +41,8 @@ const state = {
   compareOn: false,
   split: 0.5,
   showOriginal: false,
+  spotMode: false,
+  spotSize: DEFAULT_SPOT_RADIUS,
   detector: new FaceDetector(),
   detectorState: 'idle',
   detectorError: null,
@@ -67,7 +83,10 @@ function makeThumb(bitmap, size = 160) {
 
 function warpSignature(photo) {
   if (!photo) return '';
-  return WARP_KEYS.map((k) => Math.round(photo.params[k] || 0)).join(',') + `|${photo.faces.length}|${photo.warpEpoch || 0}`;
+  const faces = (photo.faceParams || [])
+    .map((f) => WARP_KEYS.map((k) => Math.round(f[k] || 0)).join(','))
+    .join(';');
+  return `${faces}|${photo.faces.length}|${photo.warpEpoch || 0}`;
 }
 
 /** Down-scaled histogram statistics used by the one-click auto preset. */
@@ -179,12 +198,13 @@ async function addFiles(files) {
         hasFace: false,
       });
       photo.bitmap = bitmap;
+      photo.healCanvas = null;
       photo.thumb = makeThumb(bitmap);
       photo.stats = analyzeImage(bitmap);
       photo.maskCanvas = blankMaskCanvas();
-      photo.history = new History(photo.params);
-      photo.detecting = true;
       photo.warpEpoch = 0;
+      photo.history = createDocumentHistory(snapshotDocument(photo));
+      photo.detecting = true;
       state.photos.push(photo);
       added.push(photo);
     } catch (err) {
@@ -212,10 +232,23 @@ async function loadSample() {
   }
 }
 
+/* ------------------------------------------------------- source / masks */
 function uploadMask(photo) {
   if (!renderer || !photo) return;
   const mask = photo.maskCanvas || blankMaskCanvas();
-  renderer.setMaskTexture(mask, mask.__under || mask);
+  renderer.setMaskTexture(mask, mask.__under || mask, mask.__wrinkle || mask, mask.__index || mask);
+}
+
+function uploadSource(photo) {
+  if (!renderer || !photo) return;
+  renderer.setSource(photo.healCanvas || photo.bitmap);
+  renderer.sourceId = photo.id;
+}
+
+/** Rebuild the spot-healed copy of the photo (null when there are no spots). */
+function rebuildHealed(photo) {
+  photo.healCanvas = photo.spots?.length ? buildHealedCanvas(photo.bitmap, photo.spots) : null;
+  if (state.activeId === photo.id) uploadSource(photo);
 }
 
 /* ------------------------------------------------------------ detection */
@@ -236,10 +269,15 @@ async function queueDetection(photo) {
     photo.detectorDelegate = state.detector.delegate;
     photo.detectMs = state.detector.lastDetectMs;
     photo.maskCanvas = sorted.length ? renderMaskCanvas(sorted) : blankMaskCanvas();
+    photo.faceParams = normalizeFaceParamsList(
+      photo.faceParams, faceSlots(sorted.length), photo.params,
+    );
+    photo.activeFace = Math.min(photo.activeFace || 0, photo.faceParams.length - 1);
+    photo.params = mergeFaceParams(photo.params, photo.faceParams[photo.activeFace]);
     photo.warpEpoch++;
     photo.detecting = false;
     photo.params = normalizeParams(photo.params);
-    photo.history.reset(photo.params);
+    photo.history.reset(snapshotDocument(photo));
   } catch (err) {
     console.error('face detection failed', err);
     state.detectorState = 'failed';
@@ -256,6 +294,7 @@ async function queueDetection(photo) {
     updateBadge();
     updateMeta();
     syncControls();
+    renderFaceChips();
     scheduleRender();
   }
   renderFilmstrip();
@@ -266,7 +305,7 @@ function meshFor(photo, cols) {
   const sig = warpSignature(photo);
   const key = `${sig}|${cols}`;
   if (photo._meshKey === key && photo._mesh) return photo._mesh;
-  const splats = buildWarpSplats(photo.faces, photo.params);
+  const splats = buildWarpSplats(photo.faces, photo.faceParams || []);
   const mesh = buildWarpMesh(splats, { cols, rows: cols, margin: 0.02 });
   photo._meshKey = key;
   photo._mesh = mesh;
@@ -319,12 +358,12 @@ function renderNow() {
   if (!photo || !renderer?.ok) return;
   if (!fitCanvas()) return;
   if (!renderer.hasSource || renderer.sourceId !== photo.id) {
-    renderer.setSource(photo.bitmap);
+    uploadSource(photo);
     uploadMask(photo);
-    renderer.sourceId = photo.id;
   }
   const mesh = meshFor(photo, 72);
   renderer.setWarpMesh(mesh);
+  renderer.setFaceUniforms(buildFaceUniforms(photo.faceParams || []));
   const uniforms = buildUniforms(photo.params);
   renderer.render({
     width: view.bufW,
@@ -335,6 +374,7 @@ function renderNow() {
     seed: 11,
   });
   updateCompareDom();
+  positionFaceTags();
 }
 
 /* ------------------------------------------------------------------- UI */
@@ -343,10 +383,8 @@ function setActive(id) {
   if (!photo) return;
   state.activeId = id;
   if (renderer) {
-    renderer.sourceId = null;
-    renderer.setSource(photo.bitmap);
+    uploadSource(photo);
     uploadMask(photo);
-    renderer.sourceId = photo.id;
   }
   invalidateWarp();
   renderFilmstrip();
@@ -354,6 +392,8 @@ function setActive(id) {
   updateEmpty();
   updateMeta();
   syncControls();
+  renderFaceChips();
+  updateSpotUi();
   scheduleRender();
 }
 
@@ -379,6 +419,12 @@ function renderFilmstrip() {
       const dot = document.createElement('span');
       dot.className = 'dot';
       b.appendChild(dot);
+      if (photo.faceCount > 1) {
+        const count = document.createElement('span');
+        count.className = 'faces-count';
+        count.textContent = `${photo.faceCount}`;
+        b.appendChild(count);
+      }
     }
     if (photo.detecting) {
       const spin = document.createElement('span');
@@ -424,13 +470,14 @@ function updateBadge() {
   }
   if (photo.faceCount > 0) {
     badge.dataset.state = 'face';
-    const mask = photo.maskCanvas && photo.maskCanvas.width ? '피부·눈·치아 마스크 적용' : '';
-    badge.textContent = `얼굴 ${photo.faceCount}명 인식 · ${mask}`;
+    badge.textContent = photo.faceCount > 1
+      ? `얼굴 ${photo.faceCount}명 인식 · 인물별 보정`
+      : '얼굴 1명 인식 · 피부·눈·치아 마스크 적용';
   } else {
     badge.dataset.state = 'noface';
     badge.textContent = state.detectorState === 'failed'
       ? 'AI 모델을 불러오지 못함 · 색감·톤만 적용'
-      : '얼굴 미검출 · 색감·톤 보정만 적용';
+      : '얼굴 미검출 · 색감·톤만 보정 적용';
   }
 }
 
@@ -460,11 +507,28 @@ function updateMeta() {
     return;
   }
   const changed = changedCount(photo.params);
-  meta.textContent = `${photo.name} · ${state.photos.length}장 · ${changed ? `${changed}개 보정 적용` : '원본'}`;
-  info.textContent = `${photo.width} × ${photo.height}px · ${photo.faceCount ? `얼굴 ${photo.faceCount}명` : '얼굴 없음'} · ${changed ? `보정 ${changed}개` : '보정 없음'}`;
-  $('viewerHint').textContent = state.compareOn
-    ? '핸들을 드래그해 원본과 비교 · 길게 누르면 전체 원본'
-    : '캔버스를 길게 누르면 원본 · B 키로 비포/애프터';
+  const faces = totalFaceChanges(photo);
+  const people = photo.faceCount || 0;
+  const edited = (photo.faceParams || []).filter((f) => faceChangedCount(f) > 0).length;
+  const parts = [];
+  if (people > 1) parts.push(`인물 ${people}명 · 인물 ${photo.activeFace + 1} 선택`);
+  if (faces) parts.push(`인물 보정 ${edited || 1}명`);
+  if (photo.spots?.length) parts.push(`스팟 ${photo.spots.length}개`);
+  if (changed || faces) parts.push(`${changed}개 보정 적용`);
+  meta.textContent = `${photo.name} · ${state.photos.length}장 · ${parts.length ? parts.join(' · ') : '원본'}`;
+  const infoParts = [
+    `${photo.width} × ${photo.height}px`,
+    people ? `얼굴 ${people}명` : '얼굴 없음',
+  ];
+  if (people > 1) infoParts.push(`인물 ${photo.activeFace + 1} 선택`);
+  if (photo.spots?.length) infoParts.push(`스팟 ${photo.spots.length}개`);
+  infoParts.push(changed || faces ? '보정 적용' : '보정 없음');
+  info.textContent = infoParts.join(' · ');
+  $('viewerHint').textContent = state.spotMode
+    ? '지울 잡티를 캔버스에서 탭하세요 · ESC로 종료'
+    : state.compareOn
+      ? '핸들을 드래그해 원본과 비교 · 길게 누르면 전체 원본'
+      : '캔버스를 길게 누르면 원본 · B 키로 비포/애프터';
 }
 
 function syncControls() {
@@ -473,6 +537,7 @@ function syncControls() {
     c.setPhoto(photo, { warpEnabled: !!photo?.hasFace });
     if (photo) c.syncValues(photo.params);
   }
+  updateSpotUi();
   updateHistoryButtons();
 }
 
@@ -501,17 +566,203 @@ function updateCompareDom() {
   $('compareHandle').style.left = pct;
 }
 
+/* ------------------------------------------------------- people (chips) */
+function renderFaceChips() {
+  const wrap = $('faceChips');
+  const photo = activePhoto();
+  wrap.innerHTML = '';
+  if (!photo || photo.faceCount < 2) {
+    wrap.hidden = true;
+    positionFaceTags();
+    return;
+  }
+  wrap.hidden = false;
+  photo.faces.forEach((lm, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'face-chip' + (i === photo.activeFace ? ' active' : '');
+    b.dataset.faceIndex = String(i);
+    b.setAttribute('aria-pressed', String(i === photo.activeFace));
+    b.innerHTML = `<span class="chip-num">${i + 1}</span><span class="chip-label">인물 ${i + 1}</span>`;
+    if (faceChangedCount(photo.faceParams?.[i]) > 0) b.classList.add('edited');
+    b.addEventListener('click', () => selectFace(i));
+    wrap.appendChild(b);
+  });
+  positionFaceTags();
+}
+
+function positionFaceTags() {
+  const layer = $('faceTags');
+  const photo = activePhoto();
+  const canvas = $('canvas');
+  layer.innerHTML = '';
+  if (!photo || photo.faceCount < 2 || canvas.classList.contains('hidden')) {
+    layer.hidden = true;
+    return;
+  }
+  const cr = canvas.getBoundingClientRect();
+  const hr = $('canvasHolder').getBoundingClientRect();
+  if (!cr.width || !cr.height) {
+    layer.hidden = true;
+    return;
+  }
+  layer.hidden = false;
+  const left = cr.left - hr.left;
+  const top = cr.top - hr.top;
+  photo.faces.forEach((lm, i) => {
+    const b = faceBounds(lm, 1.0);
+    if (!b) return;
+    const tag = document.createElement('button');
+    tag.type = 'button';
+    tag.className = 'face-tag' + (i === photo.activeFace ? ' active' : '');
+    tag.dataset.faceIndex = String(i);
+    tag.textContent = String(i + 1);
+    tag.title = `인물 ${i + 1} 선택`;
+    tag.style.left = `${left + b.cx * cr.width}px`;
+    tag.style.top = `${Math.max(top + 2, top + b.y0 * cr.height)}px`;
+    tag.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectFace(i);
+    });
+    layer.appendChild(tag);
+  });
+}
+
+function selectFace(index) {
+  const photo = activePhoto();
+  if (!photo || photo.faceCount < 2) return;
+  if (index === photo.activeFace) return;
+  Object.assign(photo, switchActiveFace(photo, index));
+  photo._meshKey = '';
+  syncControls();
+  renderFaceChips();
+  updateMeta();
+  scheduleRender();
+}
+
+function selectFaceAt(clientX, clientY) {
+  const photo = activePhoto();
+  if (!photo || photo.faceCount < 2) return false;
+  const rect = $('canvas').getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  const x = (clientX - rect.left) / rect.width;
+  const y = (clientY - rect.top) / rect.height;
+  const idx = hitTestFace(photo.faces, x, y);
+  if (idx < 0) return false;
+  selectFace(idx);
+  return true;
+}
+
+/* ------------------------------------------------------- spot healing UI */
+function setSpotMode(on) {
+  const photo = activePhoto();
+  if (on && !photo) return;
+  state.spotMode = !!on;
+  $('canvasHolder').classList.toggle('spot-mode', state.spotMode);
+  updateSpotUi();
+  updateMeta();
+  if (state.spotMode) toast('지울 잡티·점을 캔버스에서 탭하세요');
+}
+
+function setSpotSize(value) {
+  const v = Number(value);
+  if (!Number.isFinite(v)) return;
+  state.spotSize = Math.min(MAX_SPOT_RADIUS, Math.max(MIN_SPOT_RADIUS, v / 1000));
+  updateSpotUi();
+}
+
+function updateSpotUi() {
+  const photo = activePhoto();
+  for (const c of controls) {
+    c.setSpotState({
+      active: state.spotMode,
+      size: state.spotSize,
+      count: photo?.spots?.length || 0,
+      enabled: !!photo,
+    });
+  }
+  $('canvasHolder').classList.toggle('spot-mode', state.spotMode);
+}
+
+function addSpotAt(clientX, clientY) {
+  const photo = activePhoto();
+  if (!photo) return false;
+  const rect = $('canvas').getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  const spot = normalizeSpot({
+    x: (clientX - rect.left) / rect.width,
+    y: (clientY - rect.top) / rect.height,
+    r: state.spotSize,
+  });
+  if (!spot) return false;
+  photo.spots.push(spot);
+  rebuildHealed(photo);
+  commitDoc(photo);
+  updateSpotUi();
+  updateMeta();
+  scheduleRender();
+  return true;
+}
+
+function clearSpots() {
+  const photo = activePhoto();
+  if (!photo || !photo.spots?.length) return;
+  photo.spots = [];
+  rebuildHealed(photo);
+  commitDoc(photo);
+  updateSpotUi();
+  updateMeta();
+  scheduleRender();
+  toast('스팟 보정을 모두 지웠습니다');
+}
+
+/* ------------------------------------------------------------- history */
+function commitDoc(photo) {
+  if (!photo?.history) return;
+  photo.history.push(snapshotDocument(photo));
+  updateHistoryButtons();
+}
+
+function restoreDoc(photo, doc) {
+  const next = normalizeDocument(doc);
+  const spotsChanged = JSON.stringify(photo.spots || []) !== JSON.stringify(next.spots);
+  photo.params = next.params;
+  photo.faceParams = next.faceParams;
+  photo.activeFace = next.activeFace;
+  photo.params = mergeFaceParams(photo.params, photo.faceParams[photo.activeFace]);
+  photo.spots = next.spots;
+  photo.activePreset = null;
+  if (spotsChanged) rebuildHealed(photo);
+  invalidateWarp();
+  syncControls();
+  renderFaceChips();
+  updateMeta();
+  updateBadge();
+  updateHistoryButtons();
+  scheduleRender();
+}
+
 /* ------------------------------------------------------------- actions */
 function applyParams(patch, { commit = true, presetId = null } = {}) {
   const photo = activePhoto();
   if (!photo) return;
-  photo.params = normalizeParams({ ...photo.params, ...patch });
+  const gradePatch = {};
+  const facePatch = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (FACE_KEY_SET.has(key)) facePatch[key] = value;
+    else gradePatch[key] = value;
+  }
+  photo.params = normalizeParams({ ...photo.params, ...gradePatch, ...facePatch });
+  if (Object.keys(facePatch).length) {
+    photo.faceParams[photo.activeFace] = pickFaceParams(photo.params);
+  }
   photo.activePreset = presetId;
-  if (commit) photo.history.push(photo.params);
+  if (Object.keys(facePatch).length) invalidateWarp();
+  if (commit) commitDoc(photo);
   for (const c of controls) c.syncValues(photo.params);
+  renderFaceChips();
   updateMeta();
   updateBadge();
-  updateHistoryButtons();
   scheduleRender();
 }
 
@@ -519,6 +770,7 @@ function onSliderInput(key, value) {
   const photo = activePhoto();
   if (!photo) return;
   photo.params = normalizeParams({ ...photo.params, [key]: value });
+  if (FACE_KEY_SET.has(key)) photo.faceParams[photo.activeFace] = pickFaceParams(photo.params);
   photo.activePreset = null;
   if (WARP_KEYS.includes(key)) invalidateWarp();
   updateMeta();
@@ -529,9 +781,11 @@ function onSliderCommit(key, value) {
   const photo = activePhoto();
   if (!photo) return;
   photo.params = normalizeParams({ ...photo.params, [key]: value });
-  photo.history.push(photo.params);
-  updateHistoryButtons();
+  if (FACE_KEY_SET.has(key)) photo.faceParams[photo.activeFace] = pickFaceParams(photo.params);
+  if (WARP_KEYS.includes(key)) invalidateWarp();
+  commitDoc(photo);
   updateMeta();
+  renderFaceChips();
   for (const c of controls) c.updateCounts(photo.params);
 }
 
@@ -546,35 +800,30 @@ function undo() {
   const photo = activePhoto();
   const prev = photo?.history?.undo();
   if (!prev) return;
-  photo.params = normalizeParams(prev);
-  photo.activePreset = null;
-  invalidateWarp();
-  for (const c of controls) c.syncValues(photo.params);
-  updateMeta();
-  updateHistoryButtons();
-  scheduleRender();
+  restoreDoc(photo, prev);
 }
 
 function redo() {
   const photo = activePhoto();
   const next = photo?.history?.redo();
   if (!next) return;
-  photo.params = normalizeParams(next);
-  invalidateWarp();
-  for (const c of controls) c.syncValues(photo.params);
-  updateMeta();
-  updateHistoryButtons();
-  scheduleRender();
+  restoreDoc(photo, next);
 }
 
 function resetPhoto() {
   const photo = activePhoto();
   if (!photo) return;
   photo.params = defaultParams();
+  photo.faceParams = createFaceParamsList(photo.faceParams?.length || faceSlots(photo.faceCount), photo.params);
+  photo.activeFace = 0;
+  photo.spots = [];
   photo.activePreset = null;
-  photo.history.push(photo.params);
+  rebuildHealed(photo);
+  commitDoc(photo);
   invalidateWarp();
   for (const c of controls) c.syncValues(photo.params);
+  renderFaceChips();
+  updateSpotUi();
   updateMeta();
   updateHistoryButtons();
   scheduleRender();
@@ -595,18 +844,26 @@ function copyCurrent() {
   if (!photo) return;
   state.clipboard = copySettings(photo);
   const n = changedCount(photo.params);
-  toast(n ? `보정값 ${n}개를 복사했습니다 · 다른 사진에서 붙여넣기` : '기본 보정값을 복사했습니다');
+  const people = (photo.faceParams || []).length;
+  toast(n
+    ? `보정값 ${n}개를 복사했습니다 · 다른 사진에서 붙여넣기${people > 1 ? ` (인물 ${people}명 값 포함)` : ''}`
+    : '기본 보정값을 복사했습니다');
   updateClipboardButtons();
 }
 
 function pasteCurrent() {
   const photo = activePhoto();
   if (!photo || !state.clipboard) return;
-  photo.params = pasteSettings(photo, state.clipboard).params;
-  photo.activePreset = null;
-  photo.history.push(photo.params);
+  const idx = state.photos.findIndex((p) => p.id === photo.id);
+  const next = pasteSettings(photo, state.clipboard);
+  state.photos[idx] = next;
+  next.activePreset = null;
+  next.params = mergeFaceParams(next.params, next.faceParams[next.activeFace] || {});
+  rebuildHealed(next);
+  commitDoc(next);
   invalidateWarp();
-  for (const c of controls) c.syncValues(photo.params);
+  syncControls();
+  renderFaceChips();
   updateMeta();
   updateHistoryButtons();
   scheduleRender();
@@ -620,9 +877,12 @@ function applyAll() {
     toast('사진이 한 장뿐입니다 · 다른 사진을 추가해 보세요');
     return;
   }
-  const { photos, changed } = applyToAll(state.photos, photo.params, { exceptId: photo.id });
+  const { photos, changed } = applyToAll(state.photos, photo.params, {
+    exceptId: photo.id,
+    face: pickFaceParams(photo.params),
+  });
   for (const p of photos) {
-    if (p !== photo) p.history?.push(p.params);
+    if (p !== photo && p.faceParams) p.history?.push(snapshotDocument(p));
   }
   state.photos = photos;
   renderFilmstrip();
@@ -643,19 +903,22 @@ function applyPreset(id) {
   const preset = getPreset(id);
   if (!preset) return;
   const params = resolvePreset(preset, { stats: photo.stats || {}, hasFace: photo.hasFace });
+  const face = pickFaceParams(params);
   photo.params = params;
+  photo.faceParams = (photo.faceParams || []).map(() => ({ ...face }));
   photo.activePreset = id;
-  photo.history.push(params);
+  commitDoc(photo);
   invalidateWarp();
   for (const c of controls) {
     c.syncValues(params);
     c.markPreset(id);
     c.updateCounts(params);
   }
+  renderFaceChips();
   updateMeta();
   updateHistoryButtons();
   scheduleRender();
-  toast(`‘${preset.name}’ 프리셋을 적용했습니다`);
+  toast(`‘${preset.name}’ 프리셋을 적용했습니다${photo.faceCount > 1 ? ` · 인물 ${photo.faceCount}명` : ''}`);
 }
 
 /* ------------------------------------------------------------- compare */
@@ -699,6 +962,7 @@ async function runExport() {
     const outH = Math.round(photo.height * scale);
     const mesh = meshFor(photo, 96);
     renderer.setWarpMesh(mesh);
+    renderer.setFaceUniforms(buildFaceUniforms(photo.faceParams || []));
     const uniforms = buildUniforms(photo.params);
     const imageData = renderer.readPixels(outW, outH, {
       uniforms, split: 0, showOriginal: false, seed: 11,
@@ -792,10 +1056,12 @@ function bindEvents() {
   };
   ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => btnOriginal.addEventListener(ev, endOriginal));
 
-  // canvas: long press for original + compare drag
+  // canvas: tap = pick person, long press = original, spot mode = heal, compare drag
   const holder = $('canvasHolder');
   let longPressTimer = null;
+  let dragPointer = null;
   let dragging = false;
+  let press = null;
 
   const startCompareDrag = (clientX) => {
     const rect = $('canvas').getBoundingClientRect();
@@ -806,16 +1072,26 @@ function bindEvents() {
   holder.addEventListener('pointerdown', (e) => {
     const photo = activePhoto();
     if (!photo) return;
+    const canvas = $('canvas');
+    if (e.target !== canvas && !e.target.closest('#compareHandle')) return;
+    if (state.spotMode && e.target === canvas) {
+      e.preventDefault();
+      addSpotAt(e.clientX, e.clientY);
+      return;
+    }
     const onHandle = e.target.closest('#compareHandle');
-    if (state.compareOn && (onHandle || e.target === $('canvas'))) {
+    if (state.compareOn && (onHandle || e.target === canvas)) {
       dragging = true;
+      dragPointer = e.pointerId;
       holder.setPointerCapture?.(e.pointerId);
       startCompareDrag(e.clientX);
       return;
     }
-    if (e.target === $('canvas')) {
+    if (e.target === canvas) {
+      press = { x: e.clientX, y: e.clientY, t: performance.now() };
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
+        press = null;
         state.showOriginal = true;
         scheduleRender();
       }, 320);
@@ -826,17 +1102,29 @@ function bindEvents() {
     if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
     startCompareDrag(e.clientX);
   });
-  const endPointer = () => {
+  const endPointer = (e) => {
     if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
-    dragging = false;
+    if (dragging) {
+      dragging = false;
+      dragPointer = null;
+    }
     if (state.showOriginal) {
       state.showOriginal = false;
       scheduleRender();
     }
+    if (press && e) {
+      const dt = performance.now() - press.t;
+      const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
+      press = null;
+      if (dt < 320 && dist < 8 && !state.spotMode) {
+        selectFaceAt(e.clientX, e.clientY);
+      }
+    }
+    press = null;
   };
   holder.addEventListener('pointerup', endPointer);
-  holder.addEventListener('pointercancel', endPointer);
-  holder.addEventListener('pointerleave', () => { if (!dragging) endPointer(); });
+  holder.addEventListener('pointercancel', () => endPointer(null));
+  holder.addEventListener('pointerleave', (e) => { if (!dragging) endPointer(e); });
   holder.addEventListener('contextmenu', (e) => e.preventDefault());
 
   // drag & drop
@@ -867,6 +1155,9 @@ function bindEvents() {
     } else if (mod && e.key.toLowerCase() === 'y') {
       e.preventDefault();
       redo();
+    } else if (e.key === 'Escape') {
+      if (state.spotMode) setSpotMode(false);
+      else if ($('exportModal') && !$('exportModal').hidden) closeExport();
     } else if (e.key === 'b' || e.key === 'B') {
       if (document.activeElement?.tagName === 'INPUT') return;
       setCompare(!state.compareOn);
@@ -902,6 +1193,10 @@ function boot() {
     onSliderReset,
     onPreset: applyPreset,
     onResetGroup: resetGroup,
+    onSpotToggle: () => setSpotMode(!state.spotMode),
+    onSpotClear: clearSpots,
+    onSpotSize: setSpotSize,
+    onSelectFace: selectFace,
   };
   controls = [
     new Controls({ tabsEl: $('panelTabs'), bodyEl: $('panelBody'), actions: deskActions }),
@@ -912,6 +1207,7 @@ function boot() {
   updateEmpty();
   updateClipboardButtons();
   syncControls();
+  renderFaceChips();
   updateBadge();
   updateMeta();
 
@@ -936,7 +1232,10 @@ function boot() {
   }
 
   document.body.dataset.ready = '1';
-  window.__xynxpix = { state, renderer, view, applyPreset, setCompare, setSplit, addFiles, runExport };
+  window.__xynxpix = {
+    state, renderer, view, applyPreset, setCompare, setSplit, addFiles, runExport,
+    selectFace, setSpotMode, addSpotAt, clearSpots, setSpotSize,
+  };
 }
 
 boot();

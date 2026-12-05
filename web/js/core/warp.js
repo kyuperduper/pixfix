@@ -91,15 +91,20 @@ export function faceMetrics(lm) {
  */
 export function buildWarpSplats(faces, params = {}) {
   const splats = [];
-  const p = (key) => clamp((params[key] || 0) / 100, -1, 1);
+  // A flat parameter object retouches every face alike; an array holds one
+  // parameter set per person (largest face first) for per-person editing.
+  const perFace = Array.isArray(params) ? params : null;
   const push = (x, y, rx, ry, dx, dy) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
     splats.push({ x, y, rx: Math.max(0.004, rx), ry: Math.max(0.004, ry), dx, dy });
   };
 
-  for (const lm of faces || []) {
+  for (let faceIdx = 0; faceIdx < (faces || []).length; faceIdx++) {
+    const lm = faces[faceIdx];
     if (!Array.isArray(lm) || lm.length < 400) continue;
+    const pms = (perFace ? perFace[faceIdx] : params) || {};
+    const p = (key) => clamp((pms[key] || 0) / 100, -1, 1);
     const m = faceMetrics(lm);
 
     // 1) jawline / V-line — pull the jaw contour toward the face axis, chin up
@@ -190,6 +195,28 @@ export function buildWarpSplats(faces, params = {}) {
         if (!pt || pt.y > m.browY - m.h * 0.02) continue;
         push(pt.x, pt.y, radius, m.h * 0.10,
           0, (pt.y - m.browY) * 0.30 * forehead);
+      }
+    }
+
+    // 7) double chin — lift the soft tissue under the jaw toward the chin line
+    const chinAmt = p('doubleChin');
+    if (chinAmt > 0.005) {
+      // main lift: centre of the under-chin / upper-neck area
+      push(m.cx, m.chinY + m.h * 0.105, m.w * 0.34, m.h * 0.155,
+        0, -m.h * 0.060 * chinAmt);
+      // just below the chin point — a little more than the surrounding tissue
+      push(m.cx, m.chinY + m.h * 0.018, m.w * 0.24, m.h * 0.075,
+        0, -m.h * 0.026 * chinAmt);
+      // lower jaw corners follow slightly, kept narrow so the jaw shape holds
+      for (const i of [148, 176, 377, 400, 172, 397]) {
+        const pt = lm[i];
+        if (!pt) continue;
+        push(pt.x, pt.y, m.w * 0.10, m.h * 0.075, 0, -m.h * 0.014 * chinAmt);
+      }
+      // slight inward squeeze of the neck sides → slimmer under-jaw profile
+      for (const side of [-1, 1]) {
+        push(m.cx + side * m.w * 0.30, m.chinY + m.h * 0.09, m.w * 0.16, m.h * 0.12,
+          -side * m.w * 0.075 * chinAmt, -m.h * 0.008 * chinAmt);
       }
     }
   }

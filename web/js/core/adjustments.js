@@ -20,6 +20,7 @@ export const SLIDER_GROUPS = [
       { key: 'noseWidth', label: '코 폭', min: 0, max: 100, def: 0, warp: true },
       { key: 'smile', label: '입꼬리 미소', min: 0, max: 100, def: 0, warp: true },
       { key: 'forehead', label: '이마 비율', min: -100, max: 100, def: 0, warp: true },
+      { key: 'doubleChin', label: '이중턱 정리', min: 0, max: 100, def: 0, warp: true },
     ],
   },
   {
@@ -33,6 +34,18 @@ export const SLIDER_GROUPS = [
       { key: 'skinTone', label: '피부 톤 균일화', min: 0, max: 100, def: 0 },
       { key: 'redness', label: '홍조 완화', min: 0, max: 100, def: 0 },
       { key: 'darkCircles', label: '다크서클 완화', min: 0, max: 100, def: 0 },
+      { key: 'blemishRemove', label: '잡티·스팟 제거', min: 0, max: 100, def: 0 },
+    ],
+  },
+  {
+    id: 'wrinkle',
+    tab: 'face',
+    title: '주름',
+    hint: '랜드마크 영역의 깊은 주름 선만 완화하고 피부 결은 남깁니다',
+    sliders: [
+      { key: 'nasolabial', label: '팔자주름', min: 0, max: 100, def: 0 },
+      { key: 'eyeWrinkles', label: '눈가·미간 주름', min: 0, max: 100, def: 0 },
+      { key: 'neckWrinkles', label: '목주름', min: 0, max: 100, def: 0 },
     ],
   },
   {
@@ -113,6 +126,29 @@ export function normalizeParams(patch = {}) {
   const out = defaultParams();
   for (const key of PARAM_KEYS) {
     if (patch[key] !== undefined) out[key] = clampValue(key, patch[key]);
+  }
+  return out;
+}
+
+/** Face-only subset of a parameter set (per-person retouching values). */
+export function pickFaceParams(params = {}) {
+  const out = {};
+  for (const key of FACE_KEYS) out[key] = clampValue(key, params[key] ?? DEFAULT_PARAMS[key]);
+  return out;
+}
+
+/** Global (grade) subset of a parameter set — shared by every person in the photo. */
+export function pickGradeParams(params = {}) {
+  const out = {};
+  for (const key of GRADE_KEYS) out[key] = clampValue(key, params[key] ?? DEFAULT_PARAMS[key]);
+  return out;
+}
+
+/** Merge global grade values with one person's face values into a full set. */
+export function mergeFaceParams(base = {}, face = {}) {
+  const out = normalizeParams(base);
+  for (const key of FACE_KEYS) {
+    if (face[key] !== undefined) out[key] = clampValue(key, face[key]);
   }
   return out;
 }

@@ -17,6 +17,14 @@ Checks
  12.  PWA: manifest, service worker, offline reload with AI model available
  13.  Zero console errors (MediaPipe informational logs whitelisted)
 
+Stage 1 additions (stage1_suite):
+ 17.  Blemish removal — skin texture/spot energy reduced, hair untouched
+ 18.  Wrinkle masks + crease lift (nasolabial / eyeWrinkles / neckWrinkles)
+ 19.  Double chin warp + shadow — measured mesh displacement
+ 20.  Per-person retouch on a two-face photo (chips, tags, canvas tap, independent values)
+ 21.  Manual spot healing (tap to heal, spots list, undo, reset)
+ 22.  Mobile per-person + spot controls
+
 Usage:
   python3 tests/e2e_retouch.py [--skip-offline] [--keep]
 Env:
@@ -107,6 +115,9 @@ JS_STATE = """() => {
         return m;
       })() : 0,
       splats: p._splatCount || 0,
+      faceParams: p.faceParams, activeFace: p.activeFace, spots: (p.spots || []).length,
+      masks: p.maskCanvas ? { wrinkle: !!p.maskCanvas.__wrinkle, index: !!p.maskCanvas.__index,
+                             under: !!p.maskCanvas.__under } : null,
     })),
     activeId: s.activeId,
     clipboard: !!s.clipboard,
@@ -115,6 +126,82 @@ JS_STATE = """() => {
     showOriginal: s.showOriginal,
     detector: { delegate: s.detector.delegate, status: s.detector.status, loadMs: s.detector.loadMs },
   };
+}"""
+
+
+JS_ACTIVE = "window.__xynxpix.state.photos.find(p => p.id === window.__xynxpix.state.activeId)"
+
+JS_PATCH_STD = """([x, y, r]) => {
+  const c = document.querySelector('#canvas');
+  const t = document.createElement('canvas');
+  t.width = c.width; t.height = c.height;
+  const ctx = t.getContext('2d');
+  ctx.drawImage(c, 0, 0);
+  const pw = Math.max(2, Math.round(r * c.width));
+  const ph = Math.max(2, Math.round(r * c.height));
+  const d = ctx.getImageData(Math.round(x * c.width - pw / 2), Math.round(y * c.height - ph / 2), pw, ph).data;
+  let n = 0, s = 0, s2 = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+    s += l; s2 += l * l; n += 1;
+  }
+  const mean = s / n;
+  return { mean, sd: Math.sqrt(Math.max(0, s2 / n - mean * mean)), n };
+}"""
+
+JS_MASK_POINTS = """(channel) => {
+  const s = window.__xynxpix.state;
+  const p = s.photos.find(x => x.id === s.activeId) || s.photos[0];
+  const m = p.maskCanvas && p.maskCanvas.__wrinkle;
+  if (!m) return [];
+  const d = m.getContext('2d').getImageData(0, 0, m.width, m.height).data;
+  const out = [];
+  for (let y = 1; y < m.height; y += 2) {
+    for (let x = 1; x < m.width; x += 2) {
+      const i = (y * m.width + x) * 4;
+      if (d[i + channel] > 120) {
+        out.push([x / m.width, y / m.height]);
+        if (out.length >= 400) return out;
+      }
+    }
+  }
+  return out;
+}"""
+
+JS_SAMPLE_LUMA = """(points) => {
+  const c = document.querySelector('#canvas');
+  const t = document.createElement('canvas');
+  t.width = c.width; t.height = c.height;
+  const ctx = t.getContext('2d');
+  ctx.drawImage(c, 0, 0);
+  return points.map(([x, y]) => {
+    const px = Math.min(c.width - 1, Math.max(0, Math.round(x * c.width)));
+    const py = Math.min(c.height - 1, Math.max(0, Math.round(y * c.height)));
+    const d = ctx.getImageData(px, py, 1, 1).data;
+    return 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+  });
+}"""
+
+JS_MESH_DY = """() => {
+  const s = window.__xynxpix.state;
+  const p = s.photos.find(x => x.id === s.activeId) || s.photos[0];
+  if (!p._mesh || !p.faces.length) return null;
+  const lm = p.faces[0];
+  const cx = (lm[234].x + lm[454].x) / 2;
+  const chinY = lm[152].y;
+  const h = Math.hypot(lm[10].x - lm[152].x, lm[10].y - lm[152].y) || 0.4;
+  const targetX = cx;
+  const targetY = chinY + h * 0.09;
+  let best = null;
+  for (let i = 0; i < p._mesh.positions.length; i += 2) {
+    const u = p._mesh.uvs[i];
+    const v = p._mesh.uvs[i + 1];
+    const d = Math.hypot(u - targetX, v - targetY);
+    if (!best || d < best.d) {
+      best = { d, dy: (p._mesh.positions[i + 1] / 2 + 0.5) - v, dx: (p._mesh.positions[i] / 2 + 0.5) - u };
+    }
+  }
+  return best;
 }"""
 
 
@@ -429,6 +516,9 @@ def desktop_suite(browser, base, external_requests):
       return {scope: reg.scope, active: !!reg.active, script: reg.active && reg.active.scriptURL};
     }""")
     check("서비스워커 등록/활성", bool(sw and sw["active"]), str(sw))
+    sw_text = page.evaluate("async () => (await fetch('./sw.js', {cache: 'no-store'})).text()")
+    check("sw.js 캐시 버전 xynxpix-v3", "xynxpix-v3" in sw_text,
+          "v3" if "xynxpix-v3" in sw_text else sw_text[:60])
 
     ctx.close()
     return console_errors, page_errors
@@ -534,8 +624,245 @@ def mobile_suite(browser, base):
     dl.save_as(path)
     check("모바일 내보내기 다운로드", os.path.getsize(path) > 50_000, f"{os.path.getsize(path)/1024:.0f}KB")
 
+    section("16. Mobile per-person + spot controls")
+    load_photos(page, [os.path.join(ASSETS, "group.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    wait_detection(page)
+    page.locator("#filmstrip .film-item").nth(1).click()
+    page.wait_for_timeout(800)
+    page.locator("#sheetTabs .tab[data-tab='face']").click()
+    page.wait_for_timeout(400)
+    check("모바일 인물 칩 표시",
+          page.locator("#faceChips .face-chip").count() == 2
+          and page.locator("#faceChips").is_visible())
+    check("모바일 시트 인물 선택 버튼", page.locator("#sheetBody [data-face-select]").count() == 2)
+    page.locator("#sheetBody [data-face-select='1']").click()
+    page.wait_for_timeout(400)
+    check("시트에서 인물 2 선택", page.evaluate("() => window.__xynxpix.state.photos[1].activeFace") == 1)
+    page.locator('#sheetBody input[data-key="skinSmooth"]').first.scroll_into_view_if_needed()
+    page.locator('#sheetBody input[data-key="skinSmooth"]').first.fill("70")
+    page.wait_for_timeout(400)
+    check("모바일 인물별 보정 저장",
+          page.evaluate("""() => { const p = window.__xynxpix.state.photos[1];
+            return p.faceParams[1].skinSmooth === 70 && p.faceParams[0].skinSmooth === 0; }"""))
+    shot(page, "13-mobile-people.png")
+
+    spot_toggle = page.locator("#sheetBody [data-spot-toggle]")
+    spot_toggle.scroll_into_view_if_needed()
+    check("모바일 시트 스팟 도구 표시", spot_toggle.count() == 1 and spot_toggle.is_visible())
+    spot_toggle.click()
+    page.wait_for_timeout(200)
+    canvas = page.locator("#canvas").bounding_box()
+    page.mouse.click(canvas["x"] + canvas["width"] * 0.3, canvas["y"] + canvas["height"] * 0.45)
+    page.wait_for_timeout(600)
+    check("모바일 스팟 힐링 동작",
+          page.evaluate("() => window.__xynxpix.state.photos[1].spots.length") == 1)
+    m = page.evaluate("""() => ({scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth})""")
+    check("인물·스팟 UI 후에도 가로 오버플로 없음", m["scrollW"] <= m["innerW"] + 1,
+          f"{m['scrollW']}/{m['innerW']}")
+    shot(page, "14-mobile-spot.png")
+    page.keyboard.press("Escape")
+
     real_errors = [m for m in console_errors if not _ignorable(m)]
     check("모바일 콘솔 에러 0", len(real_errors) == 0, str(real_errors[:2]))
+    ctx.close()
+
+
+def stage1_suite(browser, base):
+    ctx = browser.new_context(
+        viewport={"width": 1280, "height": 800}, device_scale_factor=1, accept_downloads=True
+    )
+    page = ctx.new_page()
+    console_errors: list[str] = []
+    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
+
+    page.goto(base, wait_until="load")
+    wait_ready(page)
+    load_photos(page, [os.path.join(ASSETS, "portrait_a.jpg")])
+    wait_detection(page)
+    page.wait_for_timeout(700)
+
+    section("17. Stage 1 — blemish / spot removal")
+    st = page.evaluate(JS_STATE)
+    masks = st["photos"][0]["masks"] or {}
+    check("주름·인물 인덱스 마스크 생성", masks.get("wrinkle") and masks.get("index") and masks.get("under"),
+          str(masks))
+    page.click("#panelTabs .tab[data-tab='face']")
+    cheek = (0.42, 0.55)
+    hair = (0.50, 0.18)
+    cheek_before = page.evaluate(JS_PATCH_STD, [cheek[0], cheek[1], 0.05])
+    hair_before = page.evaluate(JS_PATCH_STD, [hair[0], hair[1], 0.03])
+    set_slider(page, "blemishRemove", 100)
+    page.wait_for_timeout(800)
+    cheek_after = page.evaluate(JS_PATCH_STD, [cheek[0], cheek[1], 0.05])
+    hair_after = page.evaluate(JS_PATCH_STD, [hair[0], hair[1], 0.03])
+    check("잡티 제거 → 피부 고주파 에너지 감소",
+          cheek_after["sd"] < cheek_before["sd"] * 0.995,
+          f"sd {cheek_before['sd']:.2f} → {cheek_after['sd']:.2f}")
+    check("잡티 제거는 머리카락을 건드리지 않음",
+          abs(hair_after["sd"] - hair_before["sd"]) < 0.6,
+          f"hair sd {hair_before['sd']:.2f} → {hair_after['sd']:.2f}")
+    check("잡티 슬라이더 값 반영", get_param(page, 0, "blemishRemove") == 100)
+    shot(page, "13-desktop-blemish.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(400)
+
+    section("18. Stage 1 — wrinkle masks & crease lift")
+    load_photos(page, [os.path.join(ASSETS, "portrait_b.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    wait_detection(page)
+    page.locator("#filmstrip .film-item").nth(1).click()
+    page.wait_for_timeout(800)
+    naso_points = page.evaluate(JS_MASK_POINTS, 0)
+    eye_points = page.evaluate(JS_MASK_POINTS, 1)
+    neck_points = page.evaluate(JS_MASK_POINTS, 2)
+    check("팔자주름 마스크 픽셀", len(naso_points) > 40, f"{len(naso_points)} px")
+    check("눈가·미간 주름 마스크 픽셀", len(eye_points) > 40, f"{len(eye_points)} px")
+    check("목주름 마스크 픽셀", len(neck_points) > 40, f"{len(neck_points)} px")
+    before_luma = page.evaluate(JS_SAMPLE_LUMA, naso_points)
+    set_slider(page, "nasolabial", 100)
+    page.wait_for_timeout(600)
+    after_luma = page.evaluate(JS_SAMPLE_LUMA, naso_points)
+    improved = sum(1 for a, b in zip(after_luma, before_luma) if a - b >= 2)
+    darkened = sum(1 for a, b in zip(after_luma, before_luma) if b - a >= 2)
+    check("팔자주름 완화 → 주름 영역이 밝아짐", improved > len(naso_points) * 0.15 and improved > darkened * 3,
+          f"improved {improved}/{len(naso_points)} (darker {darkened})")
+    eye_before = page.evaluate(JS_SAMPLE_LUMA, eye_points)
+    set_slider(page, "eyeWrinkles", 100)
+    page.wait_for_timeout(600)
+    eye_after = page.evaluate(JS_SAMPLE_LUMA, eye_points)
+    eye_improved = sum(1 for a, b in zip(eye_after, eye_before) if a - b >= 2)
+    check("눈가 주름 완화 → 눈 밑 그림자 완화", eye_improved > len(eye_points) * 0.15,
+          f"improved {eye_improved}/{len(eye_points)}")
+    set_slider(page, "neckWrinkles", 100)
+    page.wait_for_timeout(500)
+    active_vals = page.evaluate("""() => { const s = window.__xynxpix.state;
+      const p = s.photos.find(x => x.id === s.activeId);
+      return { naso: p.params.nasolabial, eye: p.params.eyeWrinkles, neck: p.params.neckWrinkles }; }""")
+    check("주름 슬라이더 값 반영",
+          active_vals["naso"] == 100 and active_vals["eye"] == 100 and active_vals["neck"] == 100,
+          str(active_vals))
+    shot(page, "14-desktop-wrinkles.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(400)
+
+    section("19. Stage 1 — double chin warp")
+    base_dy = page.evaluate(JS_MESH_DY)
+    set_slider(page, "doubleChin", 100)
+    page.wait_for_timeout(700)
+    chin_dy = page.evaluate(JS_MESH_DY)
+    st = page.evaluate(JS_STATE)
+    active_p = next(x for x in st["photos"] if x["id"] == st["activeId"])
+    check("이중턱 정리 → 턱 아래 메시가 위로 이동",
+          bool(chin_dy) and chin_dy["dy"] < -0.0015 and abs(chin_dy["dx"]) < 0.004,
+          f"dy {chin_dy['dy']:.4f} dx {chin_dy['dx']:.4f}" if chin_dy else "no mesh")
+    check("이중턱 워프 splat 생성", active_p["splats"] >= 5, f"{active_p['splats']} splats")
+    check("이중턱 워프는 상단 얼굴을 흔들지 않음",
+          bool(base_dy) and abs(base_dy["dy"]) < 1e-6, f"base {base_dy}")
+    shot(page, "15-desktop-doublechin.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    section("20. Stage 1 — per-person retouch (two faces)")
+    load_photos(page, [os.path.join(ASSETS, "group.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=30000)
+    wait_detection(page)
+    page.locator("#filmstrip .film-item").last.click()
+    page.wait_for_timeout(800)
+    active = JS_ACTIVE
+    st = page.evaluate(JS_STATE)
+    p = next(x for x in st["photos"] if x["id"] == st["activeId"])
+    check("두 사람 얼굴 인식 (인물 슬롯 2)", p["faces"] == 2 and len(p["faceParams"]) == 2,
+          f"faces={p['faces']} slots={len(p['faceParams'])}")
+    check("인물 칩 2개 · 사진 위 인물 태그 2개",
+          page.locator("#faceChips .face-chip").count() == 2 and page.locator("#faceTags .face-tag").count() == 2)
+    check("얼굴 2명 배지", "2명" in page.inner_text("#faceBadge"), page.inner_text("#faceBadge"))
+    people = page.evaluate(f"""() => {{
+      const p = {active};
+      return p.faces.map(lm => ({{ x: lm[1].x, y: lm[1].y }}));
+    }}""")
+    person1_px = pixel(page, people[0]["x"], people[0]["y"] + 0.03)
+    person2_before = pixel(page, people[1]["x"], people[1]["y"] + 0.03)
+
+    page.click("#faceChips .face-chip[data-face-index='1']")
+    page.wait_for_timeout(400)
+    check("칩으로 인물 2 선택", page.evaluate(f"() => {active}.activeFace") == 1)
+    set_slider(page, "skinSmooth", 85)
+    page.wait_for_timeout(800)
+    st = page.evaluate(JS_STATE)
+    p = next(x for x in st["photos"] if x["id"] == st["activeId"])
+    check("인물 2에만 보정값 적용",
+          p["faceParams"][1]["skinSmooth"] == 85 and p["faceParams"][0]["skinSmooth"] == 0,
+          f"p1={p['faceParams'][0]['skinSmooth']} p2={p['faceParams'][1]['skinSmooth']}")
+    person2_after = pixel(page, people[1]["x"], people[1]["y"] + 0.03)
+    person1_after = pixel(page, people[0]["x"], people[0]["y"] + 0.03)
+    check("인물 2 얼굴 픽셀 변화", diff(person2_before, person2_after) > 1,
+          f"Δ={diff(person2_before, person2_after)}")
+    check("인물 1 얼굴은 그대로", diff(person1_px, person1_after) == 0,
+          f"Δ={diff(person1_px, person1_after)}")
+    shot(page, "16-desktop-group-person2.png")
+
+    # canvas tap selects person 1 again
+    canvas = page.locator("#canvas").bounding_box()
+    page.mouse.click(canvas["x"] + canvas["width"] * people[0]["x"],
+                     canvas["y"] + canvas["height"] * (people[0]["y"] + 0.02))
+    page.wait_for_timeout(500)
+    check("캔버스 탭으로 인물 1 선택", page.evaluate(f"() => {active}.activeFace") == 0)
+    p1_val = page.evaluate(f"() => {active}.params.skinSmooth")
+    check("인물 1 슬라이더는 0", p1_val == 0, str(p1_val))
+    page.click("#faceChips .face-chip[data-face-index='1']")
+    page.wait_for_timeout(300)
+    p2_val = page.evaluate(f"() => {active}.params.skinSmooth")
+    check("다시 인물 2 선택하면 85 유지", p2_val == 85, str(p2_val))
+
+    section("21. Stage 1 — manual spot healing")
+    spot_at = (people[0]["x"] - 0.055, people[0]["y"] + 0.025)
+    page.click("#faceChips .face-chip[data-face-index='0']")
+    page.wait_for_timeout(300)
+    before_spot = pixel(page, spot_at[0], spot_at[1])
+    toggle = page.locator("#panelBody [data-spot-toggle]")
+    toggle.scroll_into_view_if_needed()
+    toggle.click()
+    page.wait_for_timeout(200)
+    check("스팟 모드 켜짐", page.evaluate("() => window.__xynxpix.state.spotMode") is True)
+    canvas = page.locator("#canvas").bounding_box()
+    page.mouse.click(canvas["x"] + canvas["width"] * spot_at[0],
+                     canvas["y"] + canvas["height"] * spot_at[1])
+    page.wait_for_timeout(700)
+    spots_n = page.evaluate(f"() => {active}.spots.length")
+    check("스팟 추가 (리스트에 저장)", spots_n == 1, str(spots_n))
+    spot_px = page.evaluate(f"""() => {{
+      const p = {active};
+      return {{ heal: !!p.healCanvas, spot: p.spots[0], size: [p.bitmap.width, p.bitmap.height] }};
+    }}""")
+    check("스팟 힐링 캔버스 생성", bool(spot_px["heal"]), str(spot_px))
+    after_spot = pixel(page, spot_at[0], spot_at[1])
+    check("스팟 위치 픽셀이 주변 패치로 보정됨", diff(before_spot, after_spot) > 0,
+          f"Δ={diff(before_spot, after_spot)}")
+    check("스팟 개수 표시", "1개" in page.inner_text("#panelBody .spot-count"),
+          page.inner_text("#panelBody .spot-count"))
+    shot(page, "17-desktop-spot.png")
+    page.keyboard.press("Control+z")
+    page.wait_for_timeout(600)
+    check("스팟 실행취소 → 리스트에서 제거",
+          page.evaluate(f"() => {active}.spots.length") == 0)
+    check("실행취소 시 힐링 캔버스도 제거",
+          page.evaluate(f"() => {active}.healCanvas") is None)
+    page.keyboard.press("Control+Shift+z")
+    page.wait_for_timeout(600)
+    check("스팟 다시실행", page.evaluate(f"() => {active}.spots.length") == 1)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check("ESC로 스팟 모드 종료", page.evaluate("() => window.__xynxpix.state.spotMode") is False)
+    clear = page.locator("#panelBody [data-spot-clear]")
+    clear.scroll_into_view_if_needed()
+    clear.click()
+    page.wait_for_timeout(500)
+    check("스팟 전체 지우기", page.evaluate(f"() => {active}.spots.length") == 0)
+
+    real_errors = [m for m in console_errors if not _ignorable(m)]
+    check("스테이지1 콘솔 에러 0", len(real_errors) == 0, str(real_errors[:2]))
     ctx.close()
 
 
@@ -560,12 +887,14 @@ def offline_suite(browser, base):
           }
           return out;
         }""")
-        vendor = dict(keys).get("xynxpix-v1-vendor", 0)
+        vendor_name = next((k for k in dict(keys) if k.startswith("xynxpix-v") and k.endswith("-vendor")), None)
+        vendor = dict(keys).get(vendor_name, 0) if vendor_name else 0
         if vendor >= 4:
             cached = True
             break
         page.wait_for_timeout(1500)
-    check("AI 런타임 오프라인 캐시 (wasm+model)", cached, f"vendor entries={dict(keys).get('xynxpix-v1-vendor', 0) if keys else 0}")
+    check("AI 런타임 오프라인 캐시 (wasm+model)", cached, f"vendor entries={vendor}")
+    check("오프라인 캐시가 최신 버전(xynxpix-v3)", vendor_name == "xynxpix-v3-vendor", str(vendor_name))
 
     ctx.set_offline(True)
     page.reload(wait_until="load")
@@ -587,7 +916,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-offline", action="store_true")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument(
+        "--suite",
+        default="desktop,mobile,stage1,offline",
+        help="comma separated subset of desktop,mobile,stage1,offline (CI time limits)",
+    )
     args = ap.parse_args()
+    suites = {s.strip() for s in args.suite.split(",") if s.strip()}
 
     os.makedirs(SHOTS, exist_ok=True)
     if os.environ.get("LD_LIBRARY_PATH") != LIBPATH and os.path.isdir(LIBPATH):
@@ -609,9 +944,13 @@ def main():
                     "--allow-file-access-from-files",
                 ],
             )
-            console_errors, page_errors = desktop_suite(browser, base, external)
-            mobile_suite(browser, base)
-            if not args.skip_offline:
+            if "desktop" in suites:
+                console_errors, page_errors = desktop_suite(browser, base, external)
+            if "mobile" in suites:
+                mobile_suite(browser, base)
+            if "stage1" in suites:
+                stage1_suite(browser, base)
+            if "offline" in suites and not args.skip_offline:
                 offline_suite(browser, base)
             browser.close()
     finally:

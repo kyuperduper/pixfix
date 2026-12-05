@@ -56,6 +56,134 @@ function points(lm, indices) {
   return indices.map((i) => lm[i]).filter(Boolean).map((p) => ({ x: p.x, y: p.y }));
 }
 
+export function mixPoint(a, b, t) {
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}
+
+/** Even-spaced points along a quadratic bezier (used for fold curves). */
+export function quadraticPoints(a, control, b, steps = 6) {
+  const out = [];
+  const n = Math.max(2, Math.floor(steps));
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const u = 1 - t;
+    out.push({
+      x: u * u * a.x + 2 * u * t * control.x + t * t * b.x,
+      y: u * u * a.y + 2 * u * t * control.y + t * t * b.y,
+    });
+  }
+  return out;
+}
+
+/**
+ * Turn a polyline into a closed band polygon with a per-point half width.
+ * `widths` may hold one number (constant) or one per point.
+ */
+export function polylineBand(points, widths) {
+  if (!points.length) return [];
+  const widthAt = (i) => (Array.isArray(widths) ? widths[i] ?? widths[widths.length - 1] : widths) || 0.001;
+  const left = [];
+  const right = [];
+  for (let i = 0; i < points.length; i++) {
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(points.length - 1, i + 1)];
+    let tx = next.x - prev.x;
+    let ty = next.y - prev.y;
+    const len = Math.hypot(tx, ty) || 1;
+    tx /= len;
+    ty /= len;
+    const nx = -ty;
+    const ny = tx;
+    const w = widthAt(i);
+    left.push({ x: points[i].x + nx * w, y: points[i].y + ny * w });
+    right.push({ x: points[i].x - nx * w, y: points[i].y - ny * w });
+  }
+  return [...left, ...right.reverse()];
+}
+
+/** Ellipse region descriptor used by the wrinkle / shadow masks. */
+export function ellipseRegion(x, y, rx, ry) {
+  return { x, y, rx: Math.max(0.002, rx), ry: Math.max(0.002, ry) };
+}
+
+/**
+ * Neck skin polygon: the lower face contour, extruded down toward the neck.
+ * Gives the neck its own retouch area (skin tone + neck wrinkles).
+ */
+export function neckPolygon(lm, metrics) {
+  const oval = points(lm, LM.FACE_OVAL).filter((p) => p.y > metrics.mouthY - metrics.h * 0.04);
+  if (oval.length < 2) return [];
+  const contour = [...oval].sort((a, b) => a.x - b.x);
+  const bottomY = Math.min(0.995, metrics.chinY + metrics.h * 0.34);
+  const bottom = contour
+    .map((p) => ({ x: metrics.cx + (p.x - metrics.cx) * 1.22, y: bottomY }))
+    .reverse();
+  return [...contour, ...bottom];
+}
+
+/** Wrinkle / shadow / fold regions for one face (normalized coordinates). */
+export function buildWrinkleShapes(lm, metrics) {
+  const m = metrics;
+  const faceW = Math.max(0.02, m.w);
+  const faceH = Math.max(0.02, m.h);
+  const eyeW = Math.max(0.01, m.eyeW);
+
+  // nasolabial folds: alar wing → mouth corner, bowed outward
+  const nasolabial = [];
+  for (const [alarIdx, mouthIdx] of [[129, 61], [358, 291]]) {
+    const alar = lm[alarIdx];
+    const mouth = lm[mouthIdx];
+    if (!alar || !mouth) continue;
+    const outward = Math.sign(alar.x - m.cx) || (alarIdx === 129 ? -1 : 1);
+    const mid = mixPoint(alar, mouth, 0.5);
+    const control = {
+      x: mid.x + outward * faceW * 0.075,
+      y: mid.y + faceH * 0.012,
+    };
+    const path = quadraticPoints(alar, control, mouth, 6);
+    const widths = path.map((_, i) => {
+      const t = i / (path.length - 1);
+      return faceW * 0.021 * (0.5 + 0.75 * Math.sin(Math.PI * t));
+    });
+    nasolabial.push(polylineBand(path, widths));
+  }
+
+  // crow's feet around the outer corners + under-eye fine lines + glabella
+  const eyeWrinkles = [];
+  const eyeLC = lm[33];
+  const eyeRC = lm[263];
+  if (eyeLC) {
+    eyeWrinkles.push(ellipseRegion(eyeLC.x - eyeW * 1.05, eyeLC.y + eyeW * 0.10, eyeW * 0.85, eyeW * 0.80));
+  }
+  if (eyeRC) {
+    eyeWrinkles.push(ellipseRegion(eyeRC.x + eyeW * 1.05, eyeRC.y + eyeW * 0.10, eyeW * 0.85, eyeW * 0.80));
+  }
+  for (const e of [
+    { idx: 144, side: -1 }, { idx: 373, side: 1 },
+  ]) {
+    const p = lm[e.idx];
+    if (p) eyeWrinkles.push(ellipseRegion(p.x, p.y + faceH * 0.022, eyeW * 0.46, faceH * 0.016));
+  }
+  const glabella = lm[168] || lm[6];
+  if (glabella) {
+    eyeWrinkles.push(ellipseRegion(glabella.x, glabella.y + faceH * 0.012, faceW * 0.055, faceH * 0.055));
+  }
+
+  // horizontal neck creases below the chin
+  const neckWrinkles = [];
+  for (let k = 0; k < 3; k++) {
+    neckWrinkles.push(ellipseRegion(
+      m.cx, m.chinY + faceH * (0.095 + k * 0.070),
+      faceW * (0.34 + k * 0.07), faceH * 0.032,
+    ));
+  }
+
+  // shadow under the jaw (relaxed together with the double-chin warp)
+  const chinShadow = [ellipseRegion(m.cx, m.chinY + faceH * 0.035, faceW * 0.30, faceH * 0.050)];
+
+  return { nasolabial, eyeWrinkles, neckWrinkles, chinShadow };
+}
+
 /** Accept either a single polygon or a list of polygons. */
 function normalizePolygons(value) {
   if (!Array.isArray(value) || !value.length) return [];
@@ -85,8 +213,23 @@ export function buildMaskShapes(lm) {
   const innerW = Math.max(0.01, dist(lm[78] || { x: 0, y: 0 }, lm[308] || { x: 0, y: 0 }));
   const mouthOpen = innerH / innerW > 0.14;
 
+  const neck = neckPolygon(lm, { cx: (lm[234]?.x + lm[454]?.x) / 2, mouthY: avg(lm, LM.MOUTH_CORNERS).y, chinY: (lm[LM.CHIN] || { y: 0.75 }).y, h: Math.max(0.05, dist(lm[10] || { y: 0.25 }, lm[LM.CHIN] || { y: 0.75 })) });
+  const wrinkle = buildWrinkleShapes(lm, {
+    cx: (lm[234]?.x + lm[454]?.x) / 2 || 0.5,
+    w: faceW,
+    h: Math.max(0.05, dist(lm[10] || { y: 0.25 }, lm[LM.CHIN] || { y: 0.75 })),
+    eyeW,
+    mouthY: avg(lm, LM.MOUTH_CORNERS).y,
+    chinY: (lm[LM.CHIN] || { y: 0.75 }).y,
+  });
+
   const shapes = {
     skin: expandPolygon(oval, 1.04),
+    neck,
+    nasolabial: wrinkle.nasolabial,
+    eyeWrinkles: wrinkle.eyeWrinkles,
+    neckWrinkles: wrinkle.neckWrinkles,
+    chinShadow: wrinkle.chinShadow,
     holes: [
       expandPolygon(eyeL, 1.35),
       expandPolygon(eyeR, 1.35),
@@ -111,7 +254,10 @@ export function buildMaskShapes(lm) {
 
 /** Union shapes of several faces (group photos). */
 export function buildMaskShapesForFaces(faces) {
-  const all = { skin: [], holes: [], eyes: [], teeth: [], underEye: [], cheeks: [] };
+  const all = {
+    skin: [], holes: [], eyes: [], teeth: [], underEye: [], cheeks: [],
+    neck: [], nasolabial: [], eyeWrinkles: [], neckWrinkles: [], chinShadow: [],
+  };
   for (const lm of faces || []) {
     if (!Array.isArray(lm) || lm.length < 400) continue;
     const s = buildMaskShapes(lm);
@@ -121,6 +267,11 @@ export function buildMaskShapesForFaces(faces) {
     if (s.teeth.length) all.teeth.push(s.teeth);
     all.underEye.push(...s.underEye);
     all.cheeks.push(...s.cheeks);
+    if (s.neck?.length) all.neck.push(s.neck);
+    all.nasolabial.push(...(s.nasolabial || []));
+    all.eyeWrinkles.push(...(s.eyeWrinkles || []));
+    all.neckWrinkles.push(...(s.neckWrinkles || []));
+    all.chinShadow.push(...(s.chinShadow || []));
   }
   return all;
 }
@@ -146,7 +297,7 @@ export function rasterizeMasks(shapes, size = 256) {
     return inside;
   };
 
-  const skins = normalizePolygons(shapes.skin).map(px);
+  const skins = [...normalizePolygons(shapes.skin), ...normalizePolygons(shapes.neck)].map(px);
   const holes = normalizePolygons(shapes.holes).map(px);
   const eyes = normalizePolygons(shapes.eyes).map(px);
   const teeth = normalizePolygons(shapes.teeth).map(px);
@@ -178,6 +329,68 @@ export function rasterizeMasks(shapes, size = 256) {
     }
   }
   return data;
+}
+
+/**
+ * Rasterize the wrinkle / chin-shadow regions.
+ * R = nasolabial, G = eye wrinkles, B = neck wrinkles, A = under-chin shadow.
+ */
+export function rasterizeRegions(shapes, size = 256) {
+  const data = new Uint8ClampedArray(size * size * 4);
+  const groups = [
+    shapes.nasolabial || [],
+    shapes.eyeWrinkles || [],
+    shapes.neckWrinkles || [],
+    shapes.chinShadow || [],
+  ];
+  const polys = groups.map((g) => normalizePolygons(g).map((poly) => poly.map((p) => ({ x: p.x * size, y: p.y * size }))));
+  const ellipses = groups.map((g) => (g || []).filter((e) => e && Number.isFinite(e.rx)));
+
+  const inPoly = (x, y, poly) => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i];
+      const b = poly[j];
+      if (((a.y > y) !== (b.y > y)) && (x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  };
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const cx = x + 0.5;
+      const cy = y + 0.5;
+      const i = (y * size + x) * 4;
+      for (let g = 0; g < 4; g++) {
+        let hit = 0;
+        for (const poly of polys[g]) if (inPoly(cx, cy, poly)) { hit = 1; break; }
+        if (!hit) {
+          for (const e of ellipses[g]) {
+            const nx = (cx / size - e.x) / e.rx;
+            const ny = (cy / size - e.y) / e.ry;
+            if (nx * nx + ny * ny <= 1) { hit = 1; break; }
+          }
+        }
+        data[i + g] = hit ? 255 : 0;
+      }
+    }
+  }
+  return data;
+}
+
+/** Coverage (0..1) of each wrinkle / shadow region — used by unit tests. */
+export function regionCoverage(shapes, size = 128) {
+  const data = rasterizeRegions(shapes, size);
+  const out = { nasolabial: 0, eyeWrinkles: 0, neckWrinkles: 0, chinShadow: 0 };
+  const keys = Object.keys(out);
+  for (let i = 0; i < data.length; i += 4) {
+    for (let g = 0; g < 4; g++) if (data[i + g] > 127) out[keys[g]] += 1;
+  }
+  const total = size * size;
+  for (const k of keys) out[k] /= total;
+  return out;
 }
 
 export function maskCoverage(shapes, size = 128) {

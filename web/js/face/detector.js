@@ -8,7 +8,7 @@ const WASM_DIR = new URL('../../vendor/mediapipe/wasm', import.meta.url).href;
 const MODEL_URL = new URL('../../vendor/models/face_landmarker.task', import.meta.url).href;
 
 export class FaceDetector {
-  constructor({ maxFaces = 4, maxSide = 1000 } = {}) {
+  constructor({ maxFaces = 6, maxSide = 1100 } = {}) {
     this.maxFaces = maxFaces;
     this.maxSide = maxSide;
     this.landmarker = null;

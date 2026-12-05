@@ -76,11 +76,52 @@ function makeTarget(gl, w, h) {
 }
 
 const UNIFORM_NAMES = [
-  'uWarp', 'uBlur', 'uMask', 'uUnder', 'uSrc', 'uTexel', 'uSize', 'uSplit', 'uShowOrig', 'uSeed',
+  'uWarp', 'uBlur', 'uBlurWide', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx', 'uSrc',
+  'uTexel', 'uSize', 'uSplit', 'uShowOrig', 'uSeed',
   'uExposure', 'uContrast', 'uHighlights', 'uShadows', 'uTemp', 'uTint', 'uSat',
   'uClarity', 'uVignette', 'uGrain',
-  'uSmooth', 'uTexture', 'uTone', 'uRedness', 'uDark', 'uEyeBright', 'uEyeClarity', 'uTeeth',
+  'uFaceA', 'uFaceB', 'uFaceC', 'uFaceD',
 ];
+
+export const MAX_FACES = 6;
+
+function emptyFaceUniforms() {
+  return {
+    a: new Float32Array(MAX_FACES * 4),
+    b: new Float32Array(MAX_FACES * 4),
+    c: new Float32Array(MAX_FACES * 4),
+    d: new Float32Array(MAX_FACES * 4),
+  };
+}
+
+/**
+ * Pack one parameter set per person into the four vec4 arrays the shader uses.
+ * A = smooth, texture, tone, redness
+ * B = dark circles, eye brightness, eye clarity, teeth
+ * C = blemish, nasolabial, eye wrinkles, neck wrinkles
+ * D = double chin, spare x3
+ */
+export function buildFaceUniforms(faceParamsList = []) {
+  const out = emptyFaceUniforms();
+  const n = (v) => Math.max(0, Math.min(1, (Number(v) || 0) / 100));
+  for (let i = 0; i < MAX_FACES; i++) {
+    const p = faceParamsList[i] || {};
+    out.a[i * 4 + 0] = n(p.skinSmooth);
+    out.a[i * 4 + 1] = n(p.skinTexture);
+    out.a[i * 4 + 2] = n(p.skinTone);
+    out.a[i * 4 + 3] = n(p.redness);
+    out.b[i * 4 + 0] = n(p.darkCircles);
+    out.b[i * 4 + 1] = n(p.eyeBrighten);
+    out.b[i * 4 + 2] = n(p.eyeClarity);
+    out.b[i * 4 + 3] = n(p.teethWhite);
+    out.c[i * 4 + 0] = n(p.blemishRemove);
+    out.c[i * 4 + 1] = n(p.nasolabial);
+    out.c[i * 4 + 2] = n(p.eyeWrinkles);
+    out.c[i * 4 + 3] = n(p.neckWrinkles);
+    out.d[i * 4 + 0] = n(p.doubleChin);
+  }
+  return out;
+}
 
 export class XynxPixRenderer {
   constructor(canvas) {
@@ -100,9 +141,14 @@ export class XynxPixRenderer {
     this.sourceTex = makeTexture(gl);
     this.maskTex = makeTexture(gl);
     this.underTex = makeTexture(gl);
+    this.wrinkleTex = makeTexture(gl);
+    this.faceIdxTex = makeTexture(gl);
+    this.faceUniforms = emptyFaceUniforms();
     this.warpTarget = null;
     this.blurTarget = null;
+    this.blurWideTarget = null;
     this.tmpTarget = null;
+    this.wideTmpTarget = null;
 
     this.mesh = program(gl, MESH_VERT, MESH_FRAG, ['aPos', 'aUv'], ['uTex']);
     this.blur = program(gl, FULLSCREEN_VERT, BLUR_FRAG, ['aPos'], ['uTex', 'uStep']);
@@ -129,24 +175,41 @@ export class XynxPixRenderer {
   setSource(bitmap) {
     const gl = this.gl;
     if (!gl) return;
+    // No row flip on upload: the mesh pass writes image row 0 at the bottom of
+    // the warp target and the composite pass reads that back as the top of the
+    // screen, which keeps the canvas upright and the masks aligned with it.
     gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
     this.hasSource = true;
   }
 
-  setMaskTexture(source, under) {
+  /**
+   * Upload the auto masks.
+   * @param {HTMLCanvasElement} source  R skin, G eyes, B teeth
+   * @param {HTMLCanvasElement} under   R under-eye, G under-chin shadow
+   * @param {HTMLCanvasElement} [wrinkle] R nasolabial, G eye wrinkles, B neck wrinkles
+   * @param {HTMLCanvasElement} [faceIdx] per-person index code
+   */
+  setMaskTexture(source, under, wrinkle, faceIdx) {
     const gl = this.gl;
     if (!gl || !source) return;
-    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    if (under) {
-      gl.bindTexture(gl.TEXTURE_2D, this.underTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, under);
-    }
+    const upload = (tex, canvas) => {
+      if (!canvas) return;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    };
+    upload(this.maskTex, source);
+    upload(this.underTex, under || source);
+    upload(this.wrinkleTex, wrinkle || source);
+    upload(this.faceIdxTex, faceIdx || source);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+  }
+
+  /** Per-person parameter arrays (see buildFaceUniforms). */
+  setFaceUniforms(faceUniforms) {
+    if (faceUniforms) this.faceUniforms = faceUniforms;
   }
 
   /** Upload the warp mesh (positions in clip space, uvs, indices). */
@@ -172,12 +235,16 @@ export class XynxPixRenderer {
     const drop = (t) => { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } };
     drop(this.warpTarget);
     drop(this.blurTarget);
+    drop(this.blurWideTarget);
     drop(this.tmpTarget);
+    drop(this.wideTmpTarget);
     this.warpTarget = makeTarget(gl, w, h);
     const bw = Math.max(2, Math.round(w / 4));
     const bh = Math.max(2, Math.round(h / 4));
     this.tmpTarget = makeTarget(gl, bw, bh);
     this.blurTarget = makeTarget(gl, bw, bh);
+    this.wideTmpTarget = makeTarget(gl, bw, bh);
+    this.blurWideTarget = makeTarget(gl, bw, bh);
   }
 
   _drawQuad() {
@@ -242,6 +309,20 @@ export class XynxPixRenderer {
     gl.uniform2f(this.blur.uniforms.uStep, 0, 1 / this.blurTarget.h);
     this._drawQuad();
 
+    // a second, much wider blur of the low frequency: catches broad fold and
+    // neck-crease shadows, used by the wrinkle treatment (texture stays intact)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.wideTmpTarget.fbo);
+    gl.viewport(0, 0, this.wideTmpTarget.w, this.wideTmpTarget.h);
+    gl.bindTexture(gl.TEXTURE_2D, this.blurTarget.tex);
+    gl.uniform2f(this.blur.uniforms.uStep, 1 / this.wideTmpTarget.w, 0);
+    this._drawQuad();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurWideTarget.fbo);
+    gl.viewport(0, 0, this.blurWideTarget.w, this.blurWideTarget.h);
+    gl.bindTexture(gl.TEXTURE_2D, this.wideTmpTarget.tex);
+    gl.uniform2f(this.blur.uniforms.uStep, 0, 1 / this.blurWideTarget.h);
+    this._drawQuad();
+
     // --- pass 3: composite to canvas ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.width, this.height);
@@ -262,6 +343,19 @@ export class XynxPixRenderer {
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, this.underTex);
     gl.uniform1i(u.uUnder, 4);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.wrinkleTex);
+    gl.uniform1i(u.uWrinkle, 5);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.faceIdxTex);
+    gl.uniform1i(u.uFaceIdx, 6);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.blurWideTarget.tex);
+    gl.uniform1i(u.uBlurWide, 7);
+    if (u.uFaceA) gl.uniform4fv(u.uFaceA, this.faceUniforms.a);
+    if (u.uFaceB) gl.uniform4fv(u.uFaceB, this.faceUniforms.b);
+    if (u.uFaceC) gl.uniform4fv(u.uFaceC, this.faceUniforms.c);
+    if (u.uFaceD) gl.uniform4fv(u.uFaceD, this.faceUniforms.d);
 
     gl.uniform2f(u.uTexel, 1 / this.width, 1 / this.height);
     gl.uniform2f(u.uSize, this.width, this.height);
@@ -300,12 +394,14 @@ export class XynxPixRenderer {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
-    for (const t of [this.warpTarget, this.blurTarget, this.tmpTarget]) {
+    for (const t of [this.warpTarget, this.blurTarget, this.blurWideTarget, this.tmpTarget, this.wideTmpTarget]) {
       if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
     }
     gl.deleteTexture(this.sourceTex);
     gl.deleteTexture(this.maskTex);
     gl.deleteTexture(this.underTex);
+    gl.deleteTexture(this.wrinkleTex);
+    gl.deleteTexture(this.faceIdxTex);
     gl.deleteBuffer(this.quadBuf);
     gl.deleteBuffer(this.meshBuf);
     gl.deleteBuffer(this.uvBuf);
@@ -316,9 +412,9 @@ export class XynxPixRenderer {
   }
 }
 
-/** Map 0..100 style parameters to normalized shader uniforms. */
-export function buildUniforms(params) {
-  const n = (v) => (v || 0) / 100;
+/** Map 0..100 style parameters to normalized global grade uniforms. */
+export function buildUniforms(params = {}) {
+  const n = (v) => (Number(v) || 0) / 100;
   return {
     exposure: (params.exposure || 0) / 50,
     contrast: n(params.contrast),
@@ -330,13 +426,5 @@ export function buildUniforms(params) {
     clarity: n(params.clarity),
     vignette: Math.max(0, n(params.vignette)),
     grain: Math.max(0, n(params.grain)),
-    smooth: n(params.skinSmooth),
-    texture: n(params.skinTexture),
-    tone: n(params.skinTone),
-    redness: n(params.redness),
-    dark: n(params.darkCircles),
-    eyeBright: n(params.eyeBrighten),
-    eyeClarity: n(params.eyeClarity),
-    teeth: n(params.teethWhite),
   };
 }

@@ -55,11 +55,14 @@ precision highp float;
 in vec2 vUv;
 out vec4 fragColor;
 
-uniform sampler2D uWarp;   // warped image (full res)
-uniform sampler2D uBlur;   // low frequency of warped image
-uniform sampler2D uMask;   // R skin, G eyes, B teeth
-uniform sampler2D uUnder;  // under-eye shadow mask
-uniform sampler2D uSrc;    // original, untouched (for before/after)
+uniform sampler2D uWarp;    // warped image (full res)
+uniform sampler2D uBlur;    // low frequency of warped image
+uniform sampler2D uBlurWide; // much wider low frequency (broad fold shadows)
+uniform sampler2D uMask;    // R skin, G eyes, B teeth
+uniform sampler2D uUnder;   // R under-eye, G under-chin shadow
+uniform sampler2D uWrinkle; // R nasolabial, G eye wrinkles, B neck wrinkles
+uniform sampler2D uFaceIdx; // R per-person index code ((i+1)/16)
+uniform sampler2D uSrc;     // original, untouched (for before/after)
 
 uniform vec2  uTexel;      // 1 / target size
 uniform vec2  uSize;       // target size in px
@@ -67,12 +70,19 @@ uniform float uSplit;      // x of the compare divider (0 = off)
 uniform float uShowOrig;   // 1 = show original everywhere
 uniform float uSeed;
 
-// grade
+// grade (global, shared by every person)
 uniform float uExposure, uContrast, uHighlights, uShadows;
 uniform float uTemp, uTint, uSat, uClarity, uVignette, uGrain;
-// face
-uniform float uSmooth, uTexture, uTone, uRedness, uDark;
-uniform float uEyeBright, uEyeClarity, uTeeth;
+
+// per person (6 faces max)
+//   A = smooth, texture, tone, redness
+//   B = dark circles, eye brightness, eye clarity, teeth
+//   C = blemish, nasolabial, eye wrinkles, neck wrinkles
+//   D = double chin, spare x3
+uniform vec4 uFaceA[6];
+uniform vec4 uFaceB[6];
+uniform vec4 uFaceC[6];
+uniform vec4 uFaceD[6];
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
@@ -96,21 +106,61 @@ void main(){
 
   float skin = clamp(m.r, 0.0, 1.0);
 
+  // ---- which person owns this pixel ----
+  float code = texture(uFaceIdx, uv).r;
+  float hasFace = step(0.001, code);
+  int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
+  vec4 A = vec4(0.0), Bp = vec4(0.0), Cp = vec4(0.0), Dp = vec4(0.0);
+  for (int i = 0; i < 6; i++) {
+    if (i == fi) {
+      A = uFaceA[i];
+      Bp = uFaceB[i];
+      Cp = uFaceC[i];
+      Dp = uFaceD[i];
+    }
+  }
+  A *= hasFace; Bp *= hasFace; Cp *= hasFace; Dp *= hasFace;
+
+  // ---- blemish / spot removal: keep the grain, drop the dark/red spot ----
+  vec3 d0 = c - lo;
+  float hfL = dot(d0, LUMA);
+  float redX = max(0.0, c.r - 0.5 * (c.g + c.b));
+  float darkSpot = smoothstep(0.0, 0.055, -hfL);
+  float redSpot = smoothstep(0.02, 0.12, redX);
+  float spotW = clamp(darkSpot + 0.7 * redSpot, 0.0, 1.0) * clamp(Cp.x, 0.0, 1.0);
+  vec3 res = c - d0 * spotW * 0.9 * skin;
+  res = mix(res, lo, spotW * 0.35 * skin);
+
   // ---- skin: frequency separation (low freq stays, high freq attenuated) ----
-  vec3 hf  = c - lo;
-  vec3 res = c - hf * (uSmooth * (1.0 - uTexture * 0.82) * skin);
-  res = mix(res, lo, uTone * 0.22 * skin);
+  vec3 hf  = res - lo;
+  res = res - hf * (A.x * (1.0 - A.y * 0.82) * skin);
+  res = mix(res, lo, A.z * 0.22 * skin);
 
   // ---- redness / blotch reduction inside skin ----
   float red = max(0.0, res.r - 0.5 * (res.g + res.b));
-  res.r -= red * (uRedness * 0.85) * skin;
-  res.g += red * (uRedness * 0.10) * skin;
+  res.r -= red * (A.w * 0.85) * skin;
+  res.g += red * (A.w * 0.10) * skin;
+
+  // ---- wrinkles: lift only the dark crease line, keep the skin texture ----
+  vec3 wr = texture(uWrinkle, uv).rgb;
+  float wAmt = clamp(wr.r * Cp.y + wr.g * Cp.z + wr.b * Cp.w, 0.0, 1.0);
+  vec3 wide = texture(uBlurWide, uv).rgb;
+  float crease = smoothstep(0.0, 0.02, dot(wide - res, LUMA));
+  res = mix(res, wide, crease * wAmt * 0.85);
+  res += crease * wAmt * 0.015;
 
   // ---- under-eye shadows ----
   float lum0 = dot(res, LUMA);
-  float ue = clamp(texture(uUnder, uv).r, 0.0, 1.0) * uDark;
+  float ue = clamp(texture(uUnder, uv).r, 0.0, 1.0) * Bp.x;
   res += (1.0 - smoothstep(0.0, 0.5, lum0)) * ue * 0.22;
   res.b -= ue * 0.03;
+
+  // ---- under-chin shadow (relaxed with the double-chin warp) ----
+  vec4 und = texture(uUnder, uv);
+  float chinMask = clamp(und.g, 0.0, 1.0) * Dp.x;
+  float chinShadow = (1.0 - smoothstep(0.0, 0.55, lum0)) * chinMask;
+  res += chinShadow * 0.20;
+  res.r += chinShadow * 0.012;
 
   // ---- eyes: clarity + iris brightness ----
   vec2 tx = uTexel * 1.6;
@@ -119,16 +169,16 @@ void main(){
       texture(uWarp, uv - vec2(tx.x, 0.0)).rgb +
       texture(uWarp, uv + vec2(0.0, tx.y)).rgb +
       texture(uWarp, uv - vec2(0.0, tx.y)).rgb);
-  vec3 eyeC = res + (res - n4) * (uEyeClarity * 2.2);
-  eyeC += (1.0 - smoothstep(0.1, 0.75, lum0)) * uEyeBright * 0.10;
-  float eyeAmt = clamp(m.g * max(uEyeBright, uEyeClarity) * 1.25, 0.0, 1.0);
+  vec3 eyeC = res + (res - n4) * (Bp.z * 2.2);
+  eyeC += (1.0 - smoothstep(0.1, 0.75, lum0)) * Bp.y * 0.10;
+  float eyeAmt = clamp(m.g * max(Bp.y, Bp.z) * 1.25, 0.0, 1.0);
   res = mix(res, eyeC, eyeAmt);
 
   // ---- teeth whitening (desaturate yellow, lift) ----
   float tl = dot(res, LUMA);
   vec3 tc = mix(res, vec3(tl) * 1.04 + 0.015, 0.55);
   tc += 0.045 * smoothstep(0.10, 0.60, tl);
-  res = mix(res, tc, clamp(m.b * uTeeth, 0.0, 1.0));
+  res = mix(res, tc, clamp(m.b * Bp.w, 0.0, 1.0));
 
   vec3 col = res;
 

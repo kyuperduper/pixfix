@@ -1,5 +1,5 @@
 /* XynxPix service worker — offline app shell + locally bundled AI model */
-const VERSION = 'xynxpix-v2';
+const VERSION = 'xynxpix-v3';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 const VENDOR_CACHE = `${VERSION}-vendor`;
@@ -13,10 +13,14 @@ const SHELL = [
   './js/gl/renderer.js',
   './js/gl/shaders.js',
   './js/core/adjustments.js',
+  './js/core/doc_state.js',
+  './js/core/face_state.js',
+  './js/core/heal.js',
   './js/core/history.js',
   './js/core/mask_shapes.js',
   './js/core/presets.js',
   './js/core/project.js',
+  './js/core/retouch.js',
   './js/core/warp.js',
   './js/face/detector.js',
   './js/face/masks.js',

@@ -4,6 +4,7 @@
  */
 import { SLIDER_GROUPS, PARAM_META, DEFAULT_PARAMS, ALL_SLIDERS } from '../core/adjustments.js';
 import { PRESETS, presetsFor } from '../core/presets.js';
+import { faceChangedCount } from '../core/face_state.js';
 
 const TABS = [
   { id: 'face', label: 'AI 인물' },
@@ -35,10 +36,32 @@ export class Controls {
         this.actions.onResetGroup?.(reset.dataset.resetGroup);
         return;
       }
+      const spotToggle = e.target.closest('[data-spot-toggle]');
+      if (spotToggle) {
+        this.actions.onSpotToggle?.();
+        return;
+      }
+      const spotClear = e.target.closest('[data-spot-clear]');
+      if (spotClear) {
+        this.actions.onSpotClear?.();
+        return;
+      }
+      const faceBtn = e.target.closest('[data-face-select]');
+      if (faceBtn) {
+        this.actions.onSelectFace?.(Number(faceBtn.dataset.faceSelect));
+        return;
+      }
       const preset = e.target.closest('[data-preset]');
       if (preset) this.actions.onPreset?.(preset.dataset.preset);
     });
     this.bodyEl.addEventListener('input', (e) => {
+      const spotSize = e.target.closest('input[data-spot-size]');
+      if (spotSize) {
+        this.actions.onSpotSize?.(Number(spotSize.value));
+        const out = this.bodyEl.querySelector('[data-spot-size-out]');
+        if (out) out.textContent = String(Math.round(Number(spotSize.value)));
+        return;
+      }
       const input = e.target.closest('input[type="range"][data-key]');
       if (!input) return;
       const key = input.dataset.key;
@@ -120,6 +143,7 @@ export class Controls {
       note.textContent = '얼굴을 찾지 못한 사진입니다. 인물 보정은 꺼지고 색감·톤 보정만 적용됩니다.';
       this.bodyEl.appendChild(note);
     }
+    if (this.tab === 'face' && photo.faceCount > 1) this._renderPeople(photo);
     const groups = SLIDER_GROUPS.filter((g) => g.tab === this.tab);
     for (const group of groups) {
       const section = document.createElement('section');
@@ -146,6 +170,104 @@ export class Controls {
       }
       this.bodyEl.appendChild(section);
     }
+    if (this.tab === 'face') this._renderSpotHealing(photo);
+  }
+
+  /** Person selector for group photos (kept in sync with the canvas chips). */
+  _renderPeople(photo) {
+    const wrap = document.createElement('div');
+    wrap.className = 'people-row';
+    const label = document.createElement('span');
+    label.className = 'people-label';
+    label.textContent = '인물';
+    wrap.appendChild(label);
+    for (let i = 0; i < photo.faceCount; i++) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'face-chip sm' + (i === photo.activeFace ? ' active' : '');
+      b.dataset.faceSelect = String(i);
+      b.setAttribute('aria-pressed', String(i === photo.activeFace));
+      b.textContent = `인물 ${i + 1}`;
+      if (faceChangedCount(photo.faceParams?.[i]) > 0) b.classList.add('edited');
+      wrap.appendChild(b);
+    }
+    this.bodyEl.appendChild(wrap);
+  }
+
+  /** Manual spot healing controls (mode toggle, brush size, reset). */
+  _renderSpotHealing(photo) {
+    const section = document.createElement('section');
+    section.className = 'group spot-group';
+    const head = document.createElement('div');
+    head.className = 'group-head';
+    head.innerHTML = '<h3>수동 스팟 힐링</h3><span class="spot-count" data-spot-count>0개</span>';
+    section.appendChild(head);
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = '지울 잡티나 점을 사진에서 탭하면 주변 피부 패치로 자연스럽게 지웁니다.';
+    section.appendChild(hint);
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'spot-toggle';
+    toggle.dataset.spotToggle = '';
+    toggle.setAttribute('aria-pressed', 'false');
+    toggle.textContent = '스팟 지우기 모드';
+    section.appendChild(toggle);
+
+    const row = document.createElement('div');
+    row.className = 'slider-row spot-size-row';
+    const top = document.createElement('div');
+    top.className = 'slider-top';
+    const label = document.createElement('label');
+    label.textContent = '브러시 크기';
+    label.htmlFor = `spot-size-${this.compact ? 'm' : 'd'}`;
+    const out = document.createElement('output');
+    out.dataset.spotSizeOut = '';
+    top.append(label, out);
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.id = label.htmlFor;
+    input.min = '4';
+    input.max = '60';
+    input.step = '1';
+    input.dataset.spotSize = '';
+    input.setAttribute('aria-label', '스팟 브러시 크기');
+    row.append(top, input);
+    section.appendChild(row);
+
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm spot-clear';
+    clear.dataset.spotClear = '';
+    clear.textContent = '스팟 전체 지우기';
+    section.appendChild(clear);
+
+    this.bodyEl.appendChild(section);
+    this._spot = { section, toggle, count: head.querySelector('[data-spot-count]'), input, out, clear };
+    this._applySpotState({ count: photo.spots?.length || 0 });
+  }
+
+  /** Push the app's spot state into the rendered controls. */
+  setSpotState({ active = false, size = 0.014, count = 0, enabled = true } = {}) {
+    this._applySpotState({ active, size, count, enabled });
+  }
+
+  _applySpotState({ active, size, count, enabled } = {}) {
+    const s = this._spot;
+    if (!s) return;
+    if (active !== undefined) {
+      s.toggle.classList.toggle('active', !!active);
+      s.toggle.setAttribute('aria-pressed', String(!!active));
+      s.toggle.textContent = active ? '스팟 지우기 종료 (ESC)' : '스팟 지우기 모드';
+    }
+    if (size !== undefined && document.activeElement !== s.input) {
+      s.input.value = String(Math.round(size * 1000));
+      s.out.textContent = String(Math.round(size * 1000));
+    }
+    if (count !== undefined) s.count.textContent = `${count}개`;
+    if (count !== undefined) s.clear.disabled = count === 0;
+    if (enabled !== undefined) s.toggle.disabled = !enabled;
   }
 
   _makeSlider(slider, photo, hasFace) {
