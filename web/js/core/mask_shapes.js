@@ -42,6 +42,28 @@ export function expandPolygon(poly, factor = 1) {
   return poly.map((p) => ({ x: c.x + (p.x - c.x) * factor, y: c.y + (p.y - c.y) * factor }));
 }
 
+/** Signed area (positive = counter-clockwise in screen coordinates). */
+export function signedArea(poly) {
+  let a = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[(i + 1) % poly.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return a / 2;
+}
+
+/**
+ * Closed polygon with a hole: outer ring + inner ring wound the other way, so a
+ * nonzero-winding fill (canvas `fill()`) leaves the centre empty.
+ */
+export function ringPolygon(outer, inner) {
+  if (!Array.isArray(outer) || outer.length < 3) return [];
+  if (!Array.isArray(inner) || inner.length < 3) return [...outer];
+  const same = signedArea(outer) * signedArea(inner) > 0;
+  return [...outer, ...(same ? [...inner].reverse() : inner)];
+}
+
 export function polygonArea(poly) {
   let a = 0;
   for (let i = 0; i < poly.length; i++) {
@@ -59,6 +81,10 @@ function points(lm, indices) {
 export function mixPoint(a, b, t) {
   return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
 }
+
+/* MediaPipe Face Mesh upper-lid contours (outer corner → inner corner). */
+export const LEFT_LID = Object.freeze([33, 246, 161, 160, 159, 158, 157, 173, 133]);
+export const RIGHT_LID = Object.freeze([263, 466, 388, 387, 386, 385, 384, 398, 362]);
 
 /** Even-spaced points along a quadratic bezier (used for fold curves). */
 export function quadraticPoints(a, control, b, steps = 6) {
@@ -191,6 +217,69 @@ function normalizePolygons(value) {
 }
 
 /**
+ * Makeup shapes for one face: lip tint area, blush cheeks, eyelid shadow band
+ * and the lash line. Pure geometry, rasterized by face/masks.js.
+ */
+export function buildMakeupShapes(lm, { eyeLC, eyeRC, eyeW, faceW, lips } = {}) {
+  const w = Math.max(0.01, eyeW || dist(lm[33] || { x: 0.4, y: 0.4 }, lm[133] || { x: 0.45, y: 0.4 }));
+  const left = eyeLC || avg(lm, LM.LEFT_EYE);
+  const right = eyeRC || avg(lm, LM.RIGHT_EYE);
+  const width = Math.max(0.02, faceW || dist(lm[234] || { x: 0.35, y: 0.5 }, lm[454] || { x: 0.65, y: 0.5 }));
+  const outer = lips || points(lm, LM.LIPS_OUTER);
+
+  const lipPoly = outer.length >= 3 ? expandPolygon(outer, 1.03) : [];
+  const lipInner = points(lm, LM.LIPS_INNER);
+
+  // blush sits on the cheekbone (a third of the face half-width out from the
+  // centre line, just below the eyes) so it stays on skin for any face shape
+  const cx = (lm[234]?.x !== undefined && lm[454]?.x !== undefined)
+    ? (lm[234].x + lm[454].x) / 2
+    : (left.x + right.x) / 2;
+  const eyeY = (left.y + right.y) / 2;
+  const blush = [
+    ellipseRegion(cx - width * 0.27, eyeY + w * 1.15, w * 0.85, w * 0.62),
+    ellipseRegion(cx + width * 0.27, eyeY + w * 1.15, w * 0.85, w * 0.62),
+  ];
+
+  const eyelid = [];
+  const lash = [];
+  for (const indices of [LEFT_LID, RIGHT_LID]) {
+    const lid = points(lm, indices);
+    if (lid.length < 3) continue;
+    const band = lid.map((p) => ({ x: p.x, y: p.y - w * 0.52 }));
+    const widths = band.map((_, i) => w * (0.30 + 0.15 * Math.sin((Math.PI * i) / Math.max(1, band.length - 1))));
+    eyelid.push(polylineBand(band, widths));
+    const line = lid.map((p) => ({ x: p.x, y: p.y - w * 0.02 }));
+    lash.push(polylineBand(line, w * 0.055));
+  }
+  return { lips: lipPoly, lipsInner: lipInner, blush, eyelid, lash };
+}
+
+/**
+ * Hair/glasses detail shapes: a ring just outside the face oval (stray hair)
+ * and the two lens regions plus the bridge (glare removal).
+ */
+export function buildDetailShapes(lm, { oval, eyeLC, eyeRC, eyeW } = {}) {
+  const face = oval && oval.length ? oval : points(lm, LM.FACE_OVAL);
+  const w = Math.max(0.01, eyeW || dist(lm[33] || { x: 0.4, y: 0.4 }, lm[133] || { x: 0.45, y: 0.4 }));
+  const left = eyeLC || avg(lm, LM.LEFT_EYE);
+  const right = eyeRC || avg(lm, LM.RIGHT_EYE);
+
+  const strayRing = face.length >= 3
+    ? ringPolygon(expandPolygon(face, 1.36), expandPolygon(face, 1.035))
+    : [];
+
+  const glasses = [
+    ellipseRegion(left.x, left.y - w * 0.08, w * 1.75, w * 1.45),
+    ellipseRegion(right.x, right.y - w * 0.08, w * 1.75, w * 1.45),
+  ];
+  const bridge = lm[133] && lm[362]
+    ? polylineBand([lm[133], mixPoint(lm[133], lm[362], 0.5), lm[362]], w * 0.20)
+    : [];
+  return { strayRing, glasses, glassesBridge: bridge };
+}
+
+/**
  * Build the mask shapes for one face.
  * @param {Array<{x:number,y:number}>} lm 468/478 landmarks, normalized
  */
@@ -249,6 +338,16 @@ export function buildMaskShapes(lm) {
     ],
     landmarks: { eyeLC, eyeRC, eyeW, mouthOpen, innerH, innerW },
   };
+
+  const makeup = buildMakeupShapes(lm, { eyeLC, eyeRC, eyeW, faceW, lips });
+  const detail = buildDetailShapes(lm, { oval, eyeLC, eyeRC, eyeW });
+  shapes.lips = makeup.lips;
+  shapes.blush = makeup.blush;
+  shapes.eyelid = makeup.eyelid;
+  shapes.lash = makeup.lash;
+  shapes.strayRing = detail.strayRing;
+  shapes.glasses = detail.glasses;
+  shapes.glassesBridge = detail.glassesBridge;
   return shapes;
 }
 
@@ -257,6 +356,7 @@ export function buildMaskShapesForFaces(faces) {
   const all = {
     skin: [], holes: [], eyes: [], teeth: [], underEye: [], cheeks: [],
     neck: [], nasolabial: [], eyeWrinkles: [], neckWrinkles: [], chinShadow: [],
+    lips: [], blush: [], eyelid: [], lash: [], strayRing: [], glasses: [], glassesBridge: [],
   };
   for (const lm of faces || []) {
     if (!Array.isArray(lm) || lm.length < 400) continue;
@@ -272,6 +372,13 @@ export function buildMaskShapesForFaces(faces) {
     all.eyeWrinkles.push(...(s.eyeWrinkles || []));
     all.neckWrinkles.push(...(s.neckWrinkles || []));
     all.chinShadow.push(...(s.chinShadow || []));
+    if (s.lips?.length) all.lips.push(s.lips);
+    all.blush.push(...(s.blush || []));
+    all.eyelid.push(...(s.eyelid || []));
+    all.lash.push(...(s.lash || []));
+    if (s.strayRing?.length) all.strayRing.push(s.strayRing);
+    all.glasses.push(...(s.glasses || []));
+    if (s.glassesBridge?.length) all.glassesBridge.push(s.glassesBridge);
   }
   return all;
 }
@@ -406,6 +513,109 @@ export function maskCoverage(shapes, size = 128) {
   return {
     skin: skin / total, eye: eye / total, teeth: teeth / total, underEye: under / total,
   };
+}
+
+/** Where each vertex sits relative to a union of polygons (even-odd rule). */
+function insidePolygons(x, y, polys) {
+  let inside = false;
+  for (const poly of polys) {
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i];
+      const b = poly[j];
+      if (((a.y > y) !== (b.y > y)) && (x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x)) {
+        inside = !inside;
+      }
+    }
+  }
+  return inside;
+}
+
+function insideEllipses(x, y, ellipses) {
+  for (const e of ellipses) {
+    if (!e || !Number.isFinite(e.rx)) continue;
+    const nx = (x - e.x) / e.rx;
+    const ny = (y - e.y) / e.ry;
+    if (nx * nx + ny * ny <= 1) return true;
+  }
+  return false;
+}
+
+function scalePolys(value, size) {
+  return normalizePolygons(value).map((poly) => poly.map((p) => ({ x: p.x * size, y: p.y * size })));
+}
+
+function scaleEllipses(list) {
+  return (list || []).filter((e) => e && Number.isFinite(e.rx));
+}
+
+/**
+ * Rasterize the makeup channels: R lips, G blush, B eyelid shadow, A lash line.
+ * Pure (no canvas) so unit tests can check placement and coverage.
+ */
+export function rasterizeMakeup(shapes, size = 256) {
+  const data = new Uint8ClampedArray(size * size * 4);
+  const lips = scalePolys(shapes.lips || [], size);
+  const blush = scaleEllipses(shapes.blush);
+  const eyelid = scalePolys(shapes.eyelid || [], size);
+  const lash = scalePolys(shapes.lash || [], size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const cx = (x + 0.5) / size;
+      const cy = (y + 0.5) / size;
+      const i = (y * size + x) * 4;
+      if (insidePolygons(cx * size, cy * size, lips)) data[i] = 255;
+      if (insideEllipses(cx, cy, blush)) data[i + 1] = 255;
+      if (insidePolygons(cx * size, cy * size, eyelid)) data[i + 2] = 255;
+      if (insidePolygons(cx * size, cy * size, lash)) data[i + 3] = 255;
+    }
+  }
+  return data;
+}
+
+/** Rasterize the detail channels: R stray-hair ring, G glasses, B lash line. */
+export function rasterizeDetail(shapes, size = 256) {
+  const data = new Uint8ClampedArray(size * size * 4);
+  const stray = scalePolys(shapes.strayRing || [], size);
+  const glasses = scaleEllipses(shapes.glasses);
+  const bridge = scalePolys(shapes.glassesBridge || [], size);
+  const lash = scalePolys(shapes.lash || [], size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const cx = (x + 0.5) / size;
+      const cy = (y + 0.5) / size;
+      const i = (y * size + x) * 4;
+      if (insidePolygons(cx * size, cy * size, stray)) data[i] = 255;
+      if (insideEllipses(cx, cy, glasses) || insidePolygons(cx * size, cy * size, bridge)) data[i + 1] = 255;
+      if (insidePolygons(cx * size, cy * size, lash)) data[i + 2] = 255;
+    }
+  }
+  return data;
+}
+
+/** Coverage (0..1) of each makeup channel — used by unit tests. */
+export function makeupCoverage(shapes, size = 128) {
+  const data = rasterizeMakeup(shapes, size);
+  const out = { lips: 0, blush: 0, eyelid: 0, lash: 0 };
+  const keys = Object.keys(out);
+  for (let i = 0; i < data.length; i += 4) {
+    for (let g = 0; g < 4; g++) if (data[i + g] > 127) out[keys[g]] += 1;
+  }
+  for (const k of keys) out[k] /= size * size;
+  return out;
+}
+
+/** Coverage (0..1) of each detail channel — used by unit tests. */
+export function detailCoverage(shapes, size = 128) {
+  const data = rasterizeDetail(shapes, size);
+  const out = { strayRing: 0, glasses: 0, lash: 0 };
+  const keys = Object.keys(out);
+  for (let i = 0; i < data.length; i += 4) {
+    out.strayRing += data[i] > 127 ? 1 : 0;
+    out.glasses += data[i + 1] > 127 ? 1 : 0;
+    out.lash += data[i + 2] > 127 ? 1 : 0;
+  }
+  for (const k of keys) out[k] /= size * size;
+  return out;
 }
 
 export { clamp };

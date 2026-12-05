@@ -1,5 +1,5 @@
-/* XynxPix service worker — offline app shell + locally bundled AI model */
-const VERSION = 'xynxpix-v3';
+/* XynxPix service worker — offline app shell + locally bundled AI models */
+const VERSION = 'xynxpix-v4';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 const VENDOR_CACHE = `${VERSION}-vendor`;
@@ -13,6 +13,8 @@ const SHELL = [
   './js/gl/renderer.js',
   './js/gl/shaders.js',
   './js/core/adjustments.js',
+  './js/core/body.js',
+  './js/core/palette.js',
   './js/core/doc_state.js',
   './js/core/face_state.js',
   './js/core/heal.js',
@@ -23,6 +25,8 @@ const SHELL = [
   './js/core/retouch.js',
   './js/core/warp.js',
   './js/face/detector.js',
+  './js/face/pose.js',
+  './js/face/segmenter.js',
   './js/face/masks.js',
   './js/ui/controls.js',
   './icons/icon-192.png',
@@ -37,6 +41,8 @@ const VENDOR = [
   './vendor/mediapipe/wasm/vision_wasm_internal.js',
   './vendor/mediapipe/wasm/vision_wasm_internal.wasm',
   './vendor/models/face_landmarker.task',
+  './vendor/models/pose_landmarker_lite.task',
+  './vendor/models/selfie_multiclass_256x256.tflite',
 ];
 
 self.addEventListener('install', (event) => {

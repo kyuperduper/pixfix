@@ -1,22 +1,36 @@
 /**
- * Right panel / mobile sheet controls: tab bar, slider groups, preset grid.
+ * Right panel / mobile sheet controls: tab bar, collapsible slider groups,
+ * colour-swatch choices and the preset grid.
  * One instance per mount point (desktop panel + mobile sheet) kept in sync.
  */
-import { SLIDER_GROUPS, PARAM_META, DEFAULT_PARAMS, ALL_SLIDERS } from '../core/adjustments.js';
+import {
+  SLIDER_GROUPS, PARAM_META, DEFAULT_PARAMS, ALL_SLIDERS, PANEL_TABS,
+} from '../core/adjustments.js';
 import { PRESETS, presetsFor } from '../core/presets.js';
 import { faceChangedCount } from '../core/face_state.js';
-
-const TABS = [
-  { id: 'face', label: 'AI 인물' },
-  { id: 'grade', label: '색감·톤' },
-  { id: 'presets', label: '프리셋' },
-];
+import { LIP_COLORS, BLUSH_TONES } from '../core/palette.js';
 
 function fmt(key, value) {
   const meta = PARAM_META[key];
+  if (meta.kind === 'choice') {
+    return meta.choices.find((c) => c.value === Math.round(value))?.label || String(value);
+  }
   const sign = meta.min < 0 && value > 0 ? '+' : '';
   return `${sign}${Math.round(value)}`;
 }
+
+/** Swatch colour for a choice key (makeup rows show actual colours). */
+function choiceColor(key, value) {
+  if (key === 'lipColor') return LIP_COLORS[value]?.hex || '#888';
+  if (key === 'blushTone') return BLUSH_TONES[value]?.hex || '#888';
+  return null;
+}
+
+const NEED_NOTE = {
+  face: '얼굴을 찾지 못해 이 보정은 꺼져 있습니다.',
+  pose: '포즈를 찾지 못해 이 보정은 꺼져 있습니다.',
+  matte: '배경 분리를 찾지 못해 이 보정은 꺼져 있습니다.',
+};
 
 export class Controls {
   constructor({ tabsEl, bodyEl, actions, compact = false }) {
@@ -27,10 +41,21 @@ export class Controls {
     this.tab = 'face';
     this.photo = null;
     this.warpEnabled = false;
+    this.caps = { face: false, pose: false, matte: false };
+    this.collapsed = new Set();
     this._tabButtons = new Map();
     this._rows = new Map();
     this._buildTabs();
     this.bodyEl.addEventListener('click', (e) => {
+      const toggle = e.target.closest('[data-group-toggle]');
+      if (toggle) {
+        const id = toggle.dataset.groupToggle;
+        if (this.collapsed.has(id)) this.collapsed.delete(id); else this.collapsed.add(id);
+        const section = toggle.closest('.group');
+        section?.classList.toggle('collapsed', this.collapsed.has(id));
+        toggle.setAttribute('aria-expanded', String(!this.collapsed.has(id)));
+        return;
+      }
       const reset = e.target.closest('[data-reset-group]');
       if (reset) {
         this.actions.onResetGroup?.(reset.dataset.resetGroup);
@@ -49,6 +74,11 @@ export class Controls {
       const faceBtn = e.target.closest('[data-face-select]');
       if (faceBtn) {
         this.actions.onSelectFace?.(Number(faceBtn.dataset.faceSelect));
+        return;
+      }
+      const choiceBtn = e.target.closest('[data-choice-key]');
+      if (choiceBtn) {
+        this.actions.onChoice?.(choiceBtn.dataset.choiceKey, Number(choiceBtn.dataset.choiceValue));
         return;
       }
       const preset = e.target.closest('[data-preset]');
@@ -82,7 +112,7 @@ export class Controls {
 
   _buildTabs() {
     this.tabsEl.innerHTML = '';
-    for (const t of TABS) {
+    for (const t of PANEL_TABS) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'tab' + (t.id === this.tab ? ' active' : '');
@@ -100,19 +130,22 @@ export class Controls {
     this.render(this.photo);
   }
 
-  setPhoto(photo, { warpEnabled = false } = {}) {
+  setPhoto(photo, { warpEnabled = false, caps = null } = {}) {
     this.photo = photo;
     this.warpEnabled = warpEnabled;
+    if (caps) this.caps = caps;
+    else this.caps = { face: !!photo?.hasFace, pose: !!photo?.hasPose, matte: !!photo?.hasMatte };
     this.render(photo);
   }
 
   /** Update tab change-count badges. */
   updateCounts(params) {
-    const counts = { face: 0, grade: 0, presets: 0 };
+    const counts = {};
+    for (const t of PANEL_TABS) counts[t.id] = 0;
     for (const s of ALL_SLIDERS) {
       const v = params?.[s.key] ?? DEFAULT_PARAMS[s.key];
       if (v === DEFAULT_PARAMS[s.key]) continue;
-      counts[s.tab] += 1;
+      counts[s.tab] = (counts[s.tab] || 0) + 1;
     }
     for (const [id, btn] of this._tabButtons) {
       const badge = btn.querySelector('.count');
@@ -125,6 +158,8 @@ export class Controls {
   render(photo) {
     this.bodyEl.innerHTML = '';
     this._rows.clear();
+    this._spot = null;
+    this._presetGrid = null;
     if (!photo) {
       const p = document.createElement('p');
       p.className = 'note-plain';
@@ -132,45 +167,76 @@ export class Controls {
       this.bodyEl.appendChild(p);
       return;
     }
-    const hasFace = !!photo.hasFace;
+    const caps = this.caps;
     if (this.tab === 'presets') {
-      this._renderPresets(photo, hasFace);
+      this._renderPresets(photo, !!photo.hasFace);
       return;
     }
-    if (!hasFace && this.tab === 'face') {
+
+    if (this.tab === 'face' && !caps.face) {
       const note = document.createElement('p');
       note.className = 'noface-note';
-      note.textContent = '얼굴을 찾지 못한 사진입니다. 인물 보정은 꺼지고 색감·톤 보정만 적용됩니다.';
+      note.textContent = '얼굴을 찾지 못한 사진입니다. 인물·메이크업 보정은 꺼지고 색감·톤 보정만 적용됩니다.';
+      this.bodyEl.appendChild(note);
+    }
+    if (this.tab === 'bg' && !caps.matte) {
+      const note = document.createElement('p');
+      note.className = 'noface-note';
+      note.textContent = '인물/배경 분리를 찾지 못했습니다. 인물이 잘 보이는 사진에서 배경·조명 보정을 사용할 수 있습니다.';
+      this.bodyEl.appendChild(note);
+    }
+    if (this.tab === 'body' && !caps.pose) {
+      const note = document.createElement('p');
+      note.className = 'noface-note';
+      note.textContent = '포즈를 찾지 못했습니다. 어깨·허리·팔·다리 보정은 꺼지고, 머리 크기는 얼굴 기준으로 적용됩니다.';
       this.bodyEl.appendChild(note);
     }
     if (this.tab === 'face' && photo.faceCount > 1) this._renderPeople(photo);
+
     const groups = SLIDER_GROUPS.filter((g) => g.tab === this.tab);
     for (const group of groups) {
-      const section = document.createElement('section');
-      section.className = 'group';
-      const head = document.createElement('div');
-      head.className = 'group-head';
-      head.innerHTML = `<h3>${group.title}</h3>`;
-      const reset = document.createElement('button');
-      reset.type = 'button';
-      reset.className = 'reset-group';
-      reset.dataset.resetGroup = group.id;
-      reset.textContent = '초기화';
-      head.appendChild(reset);
-      section.appendChild(head);
-      if (group.hint) {
-        const hint = document.createElement('p');
-        hint.className = 'hint';
-        hint.textContent = group.hint;
-        section.appendChild(hint);
-      }
-      for (const slider of group.sliders) {
-        const row = this._makeSlider(slider, photo, hasFace);
-        section.appendChild(row);
-      }
-      this.bodyEl.appendChild(section);
+      this.bodyEl.appendChild(this._makeGroup(group, photo, caps));
     }
     if (this.tab === 'face') this._renderSpotHealing(photo);
+  }
+
+  _makeGroup(group, photo, caps) {
+    const section = document.createElement('section');
+    section.className = 'group' + (this.collapsed.has(group.id) ? ' collapsed' : '');
+    const head = document.createElement('div');
+    head.className = 'group-head';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'group-toggle';
+    toggle.dataset.groupToggle = group.id;
+    toggle.setAttribute('aria-expanded', String(!this.collapsed.has(group.id)));
+    toggle.innerHTML = `<span class="chev" aria-hidden="true">▾</span><h3>${group.title}</h3>`;
+    head.appendChild(toggle);
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'reset-group';
+    reset.dataset.resetGroup = group.id;
+    reset.textContent = '초기화';
+    head.appendChild(reset);
+    section.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'group-body';
+    if (group.hint) {
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = group.hint;
+      body.appendChild(hint);
+    }
+    const disabledNeeds = new Set(['face', 'pose', 'matte'].filter((k) => !caps[k]));
+    for (const slider of group.sliders) {
+      const row = slider.kind === 'choice'
+        ? this._makeChoice(slider, photo, disabledNeeds.has(slider.needs))
+        : this._makeSlider(slider, photo, disabledNeeds.has(slider.needs));
+      body.appendChild(row);
+    }
+    section.appendChild(body);
+    return section;
   }
 
   /** Person selector for group photos (kept in sync with the canvas chips). */
@@ -270,7 +336,7 @@ export class Controls {
     if (enabled !== undefined) s.toggle.disabled = !enabled;
   }
 
-  _makeSlider(slider, photo, hasFace) {
+  _makeSlider(slider, photo, needsMissing) {
     const row = document.createElement('div');
     row.className = 'slider-row';
     row.dataset.row = slider.key;
@@ -290,12 +356,46 @@ export class Controls {
     input.step = '1';
     input.dataset.key = slider.key;
     input.setAttribute('aria-label', slider.label);
-
-    const disabled = !hasFace && PARAM_META[slider.key].tab === 'face';
-    input.disabled = disabled;
+    input.disabled = needsMissing;
 
     row.append(top, input);
-    this._rows.set(slider.key, { row, input, out });
+    this._rows.set(slider.key, { row, input, out, kind: 'range' });
+    this._paintRow(slider.key, photo.params[slider.key] ?? DEFAULT_PARAMS[slider.key]);
+    return row;
+  }
+
+  /** Colour / segmented choice row (lip colour, blush tone, light direction). */
+  _makeChoice(slider, photo, needsMissing) {
+    const row = document.createElement('div');
+    row.className = 'slider-row choice-row';
+    row.dataset.row = slider.key;
+    const top = document.createElement('div');
+    top.className = 'slider-top';
+    const label = document.createElement('label');
+    label.textContent = slider.label;
+    const out = document.createElement('output');
+    top.append(label, out);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'choice-row-buttons';
+    const buttons = new Map();
+    for (const c of slider.choices || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'choice' + (choiceColor(slider.key, c.value) ? ' swatch' : '');
+      b.dataset.choiceKey = slider.key;
+      b.dataset.choiceValue = String(c.value);
+      b.title = c.label;
+      b.setAttribute('aria-label', `${slider.label} ${c.label}`);
+      b.setAttribute('aria-pressed', 'false');
+      b.disabled = needsMissing;
+      if (choiceColor(slider.key, c.value)) b.style.setProperty('--sw', choiceColor(slider.key, c.value));
+      else b.textContent = c.label;
+      wrap.appendChild(b);
+      buttons.set(c.value, b);
+    }
+    row.append(top, wrap);
+    this._rows.set(slider.key, { row, out, buttons, kind: 'choice', meta: slider });
     this._paintRow(slider.key, photo.params[slider.key] ?? DEFAULT_PARAMS[slider.key]);
     return row;
   }
@@ -304,6 +404,16 @@ export class Controls {
     const entry = this._rows.get(key);
     if (!entry) return;
     const meta = PARAM_META[key];
+    if (entry.kind === 'choice') {
+      entry.out.textContent = fmt(key, value);
+      const current = Math.round(value);
+      for (const [v, b] of entry.buttons) {
+        b.classList.toggle('active', v === current);
+        b.setAttribute('aria-pressed', String(v === current));
+      }
+      entry.row.classList.toggle('changed', current !== DEFAULT_PARAMS[key]);
+      return;
+    }
     entry.input.value = String(value);
     entry.out.textContent = fmt(key, value);
     entry.row.classList.toggle('changed', value !== DEFAULT_PARAMS[key]);
@@ -321,20 +431,29 @@ export class Controls {
     if (!params) return;
     for (const [key, entry] of this._rows) {
       const value = params[key] ?? DEFAULT_PARAMS[key];
-      if (Number(entry.input.value) !== value) this._paintRow(key, value);
-      else entry.row.classList.toggle('changed', value !== DEFAULT_PARAMS[key]);
+      if (entry.kind === 'choice') {
+        this._paintRow(key, value);
+      } else if (Number(entry.input.value) !== value) {
+        this._paintRow(key, value);
+      } else {
+        entry.row.classList.toggle('changed', value !== DEFAULT_PARAMS[key]);
+      }
     }
     this.updateCounts(params);
   }
 
-  syncDisabled(hasFace) {
+  syncDisabled(caps) {
+    const missing = new Set(['face', 'pose', 'matte'].filter((k) => !caps?.[k]));
     for (const [key, entry] of this._rows) {
-      const meta = PARAM_META[key];
-      if (meta.tab !== 'face') continue;
-      entry.input.disabled = !hasFace;
-    }
-    if (this.tab === 'face' && this.photo && this.photo.hasFace !== hasFace) {
-      this.setPhoto({ ...this.photo, hasFace }, { warpEnabled: hasFace });
+      const needs = PARAM_META[key]?.needs;
+      const disabled = needs ? missing.has(needs) : false;
+      if (entry.kind === 'choice') {
+        for (const b of entry.buttons.values()) b.disabled = disabled;
+      } else {
+        entry.input.disabled = disabled;
+      }
+      entry.row.classList.toggle('disabled-need', disabled && !!needs);
+      entry.row.title = disabled && needs ? NEED_NOTE[needs] : '';
     }
   }
 

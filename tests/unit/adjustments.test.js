@@ -4,7 +4,7 @@ import {
   DEFAULT_PARAMS, PARAM_KEYS, ALL_SLIDERS, SLIDER_GROUPS, GRADE_KEYS, FACE_KEYS, PARAM_META,
   defaultParams, normalizeParams, clampValue, serializeParams, deserializeParams,
   paramsEqual, changedCount, isNeutral, describeParams, SERIAL_PREFIX,
-  pickFaceParams, pickGradeParams, mergeFaceParams,
+  pickFaceParams, pickGradeParams, pickGlobalParams, mergeFaceParams, GLOBAL_KEYS,
 } from '../../web/js/core/adjustments.js';
 
 test('every slider has valid metadata and a default inside its range', () => {
@@ -127,9 +127,42 @@ test('face and grade subsets split a parameter set without loss', () => {
   assert.equal(merged.nasolabial, 35, 'values not in the person set keep the base');
 });
 
-test('slider groups cover face and grade tabs exactly once', () => {
+test('slider groups cover face, background, body and grade tabs exactly once', () => {
   const keys = SLIDER_GROUPS.flatMap((g) => g.sliders.map((s) => s.key));
   assert.equal(new Set(keys).size, keys.length, 'duplicate slider key');
   assert.deepEqual(keys.sort(), PARAM_KEYS.slice().sort());
-  for (const g of SLIDER_GROUPS) assert.ok(['face', 'grade'].includes(g.tab));
+  for (const g of SLIDER_GROUPS) assert.ok(['face', 'bg', 'body', 'grade'].includes(g.tab), g.id);
+  assert.deepEqual([...new Set(SLIDER_GROUPS.map((g) => g.tab))].sort(), ['bg', 'body', 'face', 'grade']);
+});
+
+test('stage-2 tools exist with the right scope, defaults and capabilities', () => {
+  const faceTools = ['lipColor', 'lipMakeup', 'blush', 'blushTone', 'eyeMakeup', 'lashLine',
+    'strayHair', 'glassesGlare'];
+  for (const key of faceTools) {
+    assert.ok(FACE_KEYS.includes(key), `${key} must be per person`);
+    assert.equal(DEFAULT_PARAMS[key], 0, `${key} default`);
+    assert.ok(PARAM_META[key].needs, `${key} needs a capability`);
+  }
+  const photoTools = ['bgBlur', 'bgDim', 'bgClean', 'studioLight', 'studioDir',
+    'headSize', 'shoulderLine', 'waistSlim', 'limbSlim', 'clothesSmooth'];
+  for (const key of photoTools) {
+    assert.ok(!FACE_KEYS.includes(key), `${key} must be photo wide`);
+    assert.ok(GLOBAL_KEYS.includes(key), `${key} must be in GLOBAL_KEYS`);
+    assert.ok(PARAM_META[key].needs, `${key} needs a capability`);
+  }
+  assert.equal(PARAM_META.headSize.min, -50);
+  assert.equal(PARAM_META.headSize.max, 50);
+  assert.equal(PARAM_META.lipColor.kind, 'choice');
+  assert.equal(PARAM_META.lipColor.max, 5);
+  assert.equal(PARAM_META.blushTone.max, 3);
+  assert.equal(PARAM_META.studioDir.max, 2);
+  assert.equal(clampValue('lipColor', 9), 5, 'choice values clamp to the palette');
+  assert.equal(clampValue('lipColor', 2.4), 2, 'choice values snap to an index');
+  // a face merge never leaks photo-wide tools into a person slot
+  const merged = mergeFaceParams(normalizeParams({ bgBlur: 60, headSize: 20 }), { lipMakeup: 30 });
+  assert.equal(merged.bgBlur, 60);
+  assert.equal(merged.headSize, 20);
+  assert.equal(merged.lipMakeup, 30);
+  assert.equal(pickFaceParams(merged).bgBlur, undefined);
+  assert.equal(pickGlobalParams(merged).bgBlur, 60);
 });

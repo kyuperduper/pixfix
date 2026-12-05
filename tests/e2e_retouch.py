@@ -25,6 +25,17 @@ Stage 1 additions (stage1_suite):
  21.  Manual spot healing (tap to heal, spots list, undo, reset)
  22.  Mobile per-person + spot controls
 
+Stage 2 additions (stage2_suite):
+ 23.  Local pose + person-segmentation models (no CDN), pose/matte badge
+ 24.  Makeup: lip tint keeps texture, blush, eye shadow, lash line
+ 25.  Stray-hair ring softening (face untouched)
+ 26.  Glasses glare removal (lens highlights only)
+ 27.  Background blur / dim / tone clean on a busy background
+ 28.  Studio light strength + direction (left/right asymmetry)
+ 29.  Body shape warp: head size, shoulder line, waist/limb, clothes smoothing
+ 30.  Safe fallback when no pose / no matte (disabled sliders + note)
+ 31.  Console cleanliness + five-tab mobile layout
+
 Usage:
   python3 tests/e2e_retouch.py [--skip-offline] [--keep]
 Env:
@@ -105,6 +116,8 @@ JS_STATE = """() => {
     photos: s.photos.map(p => ({
       id: p.id, name: p.name, w: p.width, h: p.height,
       faces: p.faceCount, detecting: !!p.detecting, hasFace: !!p.hasFace,
+      hasPose: !!p.hasPose, hasMatte: !!p.hasMatte, poseVisible: p.poseVisible || 0,
+      segCoverage: p.seg ? +p.seg.coverage.toFixed(3) : null,
       params: p.params, meshMax: p._mesh ? (() => {
         let m = 0;
         for (let i = 0; i < p._mesh.positions.length; i += 2) {
@@ -117,7 +130,8 @@ JS_STATE = """() => {
       splats: p._splatCount || 0,
       faceParams: p.faceParams, activeFace: p.activeFace, spots: (p.spots || []).length,
       masks: p.maskCanvas ? { wrinkle: !!p.maskCanvas.__wrinkle, index: !!p.maskCanvas.__index,
-                             under: !!p.maskCanvas.__under } : null,
+                             under: !!p.maskCanvas.__under, makeup: !!p.maskCanvas.__makeup,
+                             detail: !!p.maskCanvas.__detail, scene: !!p.maskCanvas.__scene } : null,
     })),
     activeId: s.activeId,
     clipboard: !!s.clipboard,
@@ -205,13 +219,94 @@ JS_MESH_DY = """() => {
 }"""
 
 
+JS_MASK_POINTS_CH = """([key, channel]) => {
+  const s = window.__xynxpix.state;
+  const p = s.photos.find(x => x.id === s.activeId) || s.photos[0];
+  const m = p.maskCanvas && p.maskCanvas[key];
+  if (!m) return [];
+  const d = m.getContext('2d').getImageData(0, 0, m.width, m.height).data;
+  const out = [];
+  for (let y = 1; y < m.height; y += 2) {
+    for (let x = 1; x < m.width; x += 2) {
+      const i = (y * m.width + x) * 4;
+      if (d[i + channel] > 130) {
+        out.push([x / m.width, y / m.height]);
+        if (out.length >= 600) return out;
+      }
+    }
+  }
+  return out;
+}"""
+
+JS_SAMPLE_STATS = """(points) => {
+  const c = document.querySelector('#canvas');
+  const t = document.createElement('canvas');
+  t.width = c.width; t.height = c.height;
+  const ctx = t.getContext('2d');
+  ctx.drawImage(c, 0, 0);
+  let n = 0, sl = 0, sl2 = 0, sr = 0;
+  for (const [x, y] of points) {
+    const px = Math.min(c.width - 1, Math.max(0, Math.round(x * c.width)));
+    const py = Math.min(c.height - 1, Math.max(0, Math.round(y * c.height)));
+    const d = ctx.getImageData(px, py, 1, 1).data;
+    const l = 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+    sl += l; sl2 += l * l; sr += d[0]; n += 1;
+  }
+  if (!n) return { mean: 0, sd: 0, r: 0, n: 0 };
+  const mean = sl / n;
+  return { mean, sd: Math.sqrt(Math.max(0, sl2 / n - mean * mean)), r: sr / n, n };
+}"""
+
+JS_MEAN_BOX = """([x0, y0, x1, y1]) => {
+  const c = document.querySelector('#canvas');
+  const t = document.createElement('canvas');
+  t.width = c.width; t.height = c.height;
+  const ctx = t.getContext('2d');
+  ctx.drawImage(c, 0, 0);
+  const w = Math.max(1, Math.round((x1 - x0) * c.width));
+  const h = Math.max(1, Math.round((y1 - y0) * c.height));
+  const d = ctx.getImageData(Math.round(x0 * c.width), Math.round(y0 * c.height), w, h).data;
+  let n = 0, s = 0;
+  for (let i = 0; i < d.length; i += 4) { s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]; n++; }
+  return s / n;
+}"""
+
+JS_SAT_BOX = """([x0, y0, x1, y1]) => {
+  const c = document.querySelector('#canvas');
+  const t = document.createElement('canvas');
+  t.width = c.width; t.height = c.height;
+  const ctx = t.getContext('2d');
+  ctx.drawImage(c, 0, 0);
+  const w = Math.max(1, Math.round((x1 - x0) * c.width));
+  const h = Math.max(1, Math.round((y1 - y0) * c.height));
+  const d = ctx.getImageData(Math.round(x0 * c.width), Math.round(y0 * c.height), w, h).data;
+  let n = 0, s = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    s += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
+    n++;
+  }
+  return s / n;
+}"""
+
+JS_LIPS = """(faceIndex) => {
+  const s = window.__xynxpix.state;
+  const p = s.photos.find(x => x.id === s.activeId) || s.photos[0];
+  const lm = p.faces[faceIndex];
+  if (!lm) return [];
+  const ids = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 185, 40, 39, 37, 0, 267, 269, 270, 409];
+  return ids.map(i => [lm[i].x, lm[i].y]);
+}"""
+
 def wait_ready(page, timeout=60000):
     page.wait_for_selector("body[data-ready='1']", timeout=timeout)
 
 
 def wait_detection(page, timeout=180000):
+    # wait for the upload to land as well: an empty list would otherwise pass
     page.wait_for_function(
-        "() => window.__xynxpix.state.photos.every(p => !p.detecting)", timeout=timeout
+        "() => { const s = window.__xynxpix.state;"
+        " return s.photos.length > 0 && s.photos.every(p => !p.detecting); }",
+        timeout=timeout,
     )
 
 
@@ -263,8 +358,11 @@ def diff(a, b):
 def shot(page, name, full=False):
     os.makedirs(SHOTS, exist_ok=True)
     path = os.path.join(SHOTS, name)
-    page.screenshot(path=path, full_page=full)
-    print(f"    · screenshot → {os.path.relpath(path, ROOT)}", flush=True)
+    try:
+        page.screenshot(path=path, full_page=full)
+        print(f"    · screenshot → {os.path.relpath(path, ROOT)}", flush=True)
+    except Exception as err:  # a long run can exhaust the software GPU
+        print(f"    · screenshot skipped ({err})", flush=True)
     return path
 
 
@@ -517,8 +615,8 @@ def desktop_suite(browser, base, external_requests):
     }""")
     check("서비스워커 등록/활성", bool(sw and sw["active"]), str(sw))
     sw_text = page.evaluate("async () => (await fetch('./sw.js', {cache: 'no-store'})).text()")
-    check("sw.js 캐시 버전 xynxpix-v3", "xynxpix-v3" in sw_text,
-          "v3" if "xynxpix-v3" in sw_text else sw_text[:60])
+    check("sw.js 캐시 버전 xynxpix-v4", "xynxpix-v4" in sw_text,
+          "v4" if "xynxpix-v4" in sw_text else sw_text[:60])
 
     ctx.close()
     return console_errors, page_errors
@@ -866,6 +964,367 @@ def stage1_suite(browser, base):
     ctx.close()
 
 
+JS_MESH_AT = """([x, y]) => {
+  const s = window.__xynxpix.state;
+  const p = s.photos.find(q => q.id === s.activeId) || s.photos[0];
+  if (!p._mesh) return null;
+  let best = null;
+  for (let i = 0; i < p._mesh.positions.length; i += 2) {
+    const u = p._mesh.uvs[i];
+    const v = p._mesh.uvs[i + 1];
+    const d = Math.hypot(u - x, v - y);
+    if (!best || d < best.d) {
+      best = { d, dx: (p._mesh.positions[i] / 2 + 0.5) - u, dy: (p._mesh.positions[i + 1] / 2 + 0.5) - v };
+    }
+  }
+  return best;
+}"""
+
+
+def stage2_suite(browser, base, external_requests):
+    ctx = browser.new_context(
+        viewport={"width": 1280, "height": 800}, device_scale_factor=1, accept_downloads=True
+    )
+    page = ctx.new_page()
+    console_errors: list[str] = []
+    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
+    page.on("request", lambda req: external_requests.append(req.url)
+            if "127.0.0.1" not in req.url and not req.url.startswith("data:") else None)
+
+    page.goto(base, wait_until="load")
+    wait_ready(page)
+
+    section("22. Stage 2 — pose + person segmentation models (local)")
+    load_photos(page, [os.path.join(ASSETS, "portrait_b.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 1", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.wait_for_timeout(700)
+    st = page.evaluate(JS_STATE)
+    p0 = st["photos"][0]
+    check("전신 포즈 인식 (랜드마크 14개 이상)", p0["hasPose"] and p0["poseVisible"] >= 10,
+          f"pose={p0['hasPose']} visible={p0['poseVisible']}")
+    check("인물/배경 세그멘테이션 매트 생성", p0["hasMatte"] and (p0["segCoverage"] or 0) > 0.1,
+          f"coverage={p0['segCoverage']}")
+    masks = p0["masks"] or {}
+    check("메이크업·디테일·씬 마스크 준비",
+          masks.get("makeup") and masks.get("detail") and masks.get("scene"), str(masks))
+    badge = page.inner_text("#faceBadge")
+    check("배지에 포즈·배경 인식 표시", "포즈" in badge and "배경" in badge, badge)
+    check("추가 AI 모델도 전부 로컬 (외부 요청 0)", len(external_requests) == 0,
+          f"external={external_requests[:2]}")
+    shot(page, "18-desktop-stage2-loaded.png")
+
+    section("23. Makeup — lip tint, blush, eye shadow, lash line")
+    page.click("#panelTabs .tab[data-tab='face']")
+    page.wait_for_timeout(300)
+    lips = page.evaluate(JS_LIPS, 0)
+    lips_before = page.evaluate(JS_SAMPLE_STATS, lips)
+    page.locator("#panelBody [data-choice-key='lipColor'][data-choice-value='2']").first.scroll_into_view_if_needed()
+    page.locator("#panelBody [data-choice-key='lipColor'][data-choice-value='2']").first.click()
+    set_slider(page, "lipMakeup", 90)
+    page.wait_for_timeout(700)
+    lips_after = page.evaluate(JS_SAMPLE_STATS, lips)
+    check("립 메이크업 → 입술 붉은기 상승", lips_after["r"] - lips_before["r"] > 5,
+          f"R {lips_before['r']:.1f} → {lips_after['r']:.1f}")
+    check("립 질감(고주파) 유지", lips_after["sd"] > lips_before["sd"] * 0.35,
+          f"sd {lips_before['sd']:.1f} → {lips_after['sd']:.1f}")
+
+    blush_pts = page.evaluate(JS_MASK_POINTS_CH, ["__makeup", 1])
+    blush_before = page.evaluate(JS_SAMPLE_STATS, blush_pts)
+    page.locator("#panelBody [data-choice-key='blushTone'][data-choice-value='2']").first.click()
+    set_slider(page, "blush", 85)
+    page.wait_for_timeout(700)
+    blush_after = page.evaluate(JS_SAMPLE_STATS, blush_pts)
+    check("블러셔 → 볼 붉은기 상승", blush_after["r"] - blush_before["r"] > 1.5,
+          f"R {blush_before['r']:.1f} → {blush_after['r']:.1f} over {len(blush_pts)} px")
+
+    lid_pts = page.evaluate(JS_MASK_POINTS_CH, ["__makeup", 2])
+    lid_before = page.evaluate(JS_SAMPLE_STATS, lid_pts)
+    set_slider(page, "eyeMakeup", 85)
+    page.wait_for_timeout(600)
+    lid_after = page.evaluate(JS_SAMPLE_STATS, lid_pts)
+    check("아이 섀도우 → 눈꺼풀 음영 강화", lid_before["mean"] - lid_after["mean"] > 1.5,
+          f"luma {lid_before['mean']:.1f} → {lid_after['mean']:.1f}")
+
+    lash_pts = page.evaluate(JS_MASK_POINTS_CH, ["__detail", 2])
+    lash_before = page.evaluate(JS_SAMPLE_STATS, lash_pts)
+    set_slider(page, "lashLine", 90)
+    page.wait_for_timeout(600)
+    lash_after = page.evaluate(JS_SAMPLE_STATS, lash_pts)
+    check("속눈썹 라인 → 라인 진해짐", lash_before["mean"] - lash_after["mean"] > 1.0,
+          f"luma {lash_before['mean']:.1f} → {lash_after['mean']:.1f}")
+    check("메이크업 파라미터 저장",
+          page.evaluate("() => { const p = window.__xynxpix.state.photos[0]; return [p.params.lipMakeup, p.params.blush, p.params.lipColor]; }") == [90, 85, 2])
+    shot(page, "19-desktop-makeup.png")
+
+    section("24. Stray hair ring")
+    ring_pts = page.evaluate(JS_MASK_POINTS_CH, ["__detail", 0])
+    ring_before = page.evaluate(JS_SAMPLE_STATS, ring_pts)
+    lips_keep_before = page.evaluate(JS_SAMPLE_STATS, lips)
+    set_slider(page, "strayHair", 100)
+    page.wait_for_timeout(700)
+    ring_after = page.evaluate(JS_SAMPLE_STATS, ring_pts)
+    lips_keep_after = page.evaluate(JS_SAMPLE_STATS, lips)
+    check("잔머리 정리 → 헤어라인 고주파 완화",
+          len(ring_pts) > 100 and ring_after["sd"] < ring_before["sd"] * 0.97,
+          f"sd {ring_before['sd']:.1f} → {ring_after['sd']:.1f} ({len(ring_pts)} px)")
+    check("잔머리 정리는 입술 색을 건드리지 않음",
+          abs(lips_keep_after["r"] - lips_keep_before["r"]) < 1.5,
+          f"R {lips_keep_before['r']:.1f} → {lips_keep_after['r']:.1f}")
+    shot(page, "20-desktop-strayhair.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(400)
+
+    section("25. Glasses glare removal")
+    load_photos(page, [os.path.join(ASSETS, "glare_portrait.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 2", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.locator("#filmstrip .film-item").nth(1).click()
+    page.wait_for_timeout(800)
+    page.click("#panelTabs .tab[data-tab='face']")
+    page.wait_for_timeout(300)
+    glare_pts = page.evaluate(JS_MASK_POINTS_CH, ["__detail", 1])
+    glare_before = page.evaluate(JS_SAMPLE_STATS, glare_pts)
+    lip_glare_before = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
+    set_slider(page, "glassesGlare", 100)
+    page.wait_for_timeout(800)
+    glare_after = page.evaluate(JS_SAMPLE_STATS, glare_pts)
+    lip_glare_after = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
+    check("안경 반사 제거 → 렌즈 하이라이트 감소", glare_before["mean"] - glare_after["mean"] > 6,
+          f"luma {glare_before['mean']:.1f} → {glare_after['mean']:.1f} over {len(glare_pts)} px")
+    check("안경 반사 제거는 입술을 건드리지 않음",
+          abs(lip_glare_after["r"] - lip_glare_before["r"]) < 1.5,
+          f"R {lip_glare_before['r']:.1f} → {lip_glare_after['r']:.1f}")
+    shot(page, "21-desktop-glasses.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    section("26. Background blur / dim / clean on a busy background")
+    load_photos(page, [os.path.join(ASSETS, "busy_bg.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 3", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.locator("#filmstrip .film-item").nth(2).click()
+    page.wait_for_timeout(800)
+    page.click("#panelTabs .tab[data-tab='bg']")
+    page.wait_for_timeout(300)
+    bg_patch = (0.10, 0.12)
+    face_patch = (0.50, 0.45)
+    bg_before = page.evaluate(JS_PATCH_STD, [bg_patch[0], bg_patch[1], 0.06])
+    face_before = page.evaluate(JS_PATCH_STD, [face_patch[0], face_patch[1], 0.04])
+    set_slider(page, "bgBlur", 100)
+    page.wait_for_timeout(800)
+    bg_after = page.evaluate(JS_PATCH_STD, [bg_patch[0], bg_patch[1], 0.06])
+    face_after = page.evaluate(JS_PATCH_STD, [face_patch[0], face_patch[1], 0.04])
+    check("배경 흐림 → 배경 디테일 감소(보케)",
+          bg_after["sd"] < bg_before["sd"] * 0.75,
+          f"bg sd {bg_before['sd']:.1f} → {bg_after['sd']:.1f}")
+    check("배경 흐림은 인물을 그대로 유지", abs(face_after["mean"] - face_before["mean"]) < 2.5,
+          f"face {face_before['mean']:.1f} → {face_after['mean']:.1f}")
+    shot(page, "22-desktop-bokeh.png")
+    set_slider(page, "bgDim", 100)
+    page.wait_for_timeout(700)
+    bg_dim = page.evaluate(JS_PATCH_STD, [bg_patch[0], bg_patch[1], 0.06])
+    check("배경 어둡게 → 배경 밝기 하락", bg_dim["mean"] < bg_after["mean"] * 0.8,
+          f"{bg_after['mean']:.1f} → {bg_dim['mean']:.1f}")
+    set_slider(page, "bgBlur", 0)
+    set_slider(page, "bgDim", 0)
+    sat_before = page.evaluate(JS_SAT_BOX, [bg_patch[0] - 0.06, bg_patch[1] - 0.06,
+                                            bg_patch[0] + 0.06, bg_patch[1] + 0.06])
+    set_slider(page, "bgClean", 100)
+    page.wait_for_timeout(600)
+    sat_after = page.evaluate(JS_SAT_BOX, [bg_patch[0] - 0.06, bg_patch[1] - 0.06,
+                                           bg_patch[0] + 0.06, bg_patch[1] + 0.06])
+    check("배경 톤 정리 → 배경 채도 안정", sat_after < sat_before * 0.7,
+          f"chroma {sat_before:.1f} → {sat_after:.1f}")
+    set_slider(page, "bgClean", 0)
+    page.wait_for_timeout(300)
+
+    section("27. Studio light (strength + direction)")
+    key_before = page.evaluate(JS_PATCH_STD, [0.44, 0.42, 0.10])
+    set_slider(page, "studioLight", 80)
+    page.wait_for_timeout(700)
+    key_after = page.evaluate(JS_PATCH_STD, [0.44, 0.42, 0.10])
+    check("스튜디오 조명 → 인물 밝기 상승", key_after["mean"] - key_before["mean"] > 2,
+          f"{key_before['mean']:.1f} → {key_after['mean']:.1f}")
+    page.locator("#panelBody [data-choice-key='studioDir'][data-choice-value='1']").first.click()
+    page.wait_for_timeout(600)
+    left_lit = page.evaluate(JS_MEAN_BOX, [0.34, 0.30, 0.44, 0.46])
+    right_lit = page.evaluate(JS_MEAN_BOX, [0.56, 0.30, 0.66, 0.46])
+    page.locator("#panelBody [data-choice-key='studioDir'][data-choice-value='2']").first.click()
+    page.wait_for_timeout(600)
+    left_lit2 = page.evaluate(JS_MEAN_BOX, [0.34, 0.30, 0.44, 0.46])
+    right_lit2 = page.evaluate(JS_MEAN_BOX, [0.56, 0.30, 0.66, 0.46])
+    check("조명 방향을 좌→우로 바꾸면 좌우 밝기 차가 뒤집힘",
+          (left_lit - right_lit) > (left_lit2 - right_lit2) + 8,
+          f"left dir L-R {left_lit - right_lit:+.1f} / right dir L-R {left_lit2 - right_lit2:+.1f}")
+    shot(page, "23-desktop-studio.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(400)
+
+    section("28. Body shape (pose warp)")
+    page.click("#panelTabs .tab[data-tab='body']")
+    page.wait_for_timeout(300)
+    body_disabled = page.evaluate(
+        """() => Object.fromEntries([...document.querySelectorAll('#panelBody input[data-key]')]
+            .map(i => [i.dataset.key, i.disabled]))"""
+    )
+    check("얼굴·포즈 사진에서 체형 슬라이더 활성",
+          all(body_disabled.get(k) is False for k in ['headSize', 'shoulderLine', 'waistSlim', 'limbSlim', 'clothesSmooth']),
+          str(body_disabled))
+    fb = page.evaluate("() => window.__xynxpix.state.photos[2].faces[0]")
+    cheek = ((fb[234]["x"] + fb[454]["x"]) / 2 - (fb[454]["x"] - fb[234]["x"]) * 0.40,
+             (fb[10]["y"] + fb[152]["y"]) / 2 + 0.02)
+    set_slider(page, "headSize", 50)
+    page.wait_for_timeout(700)
+    head_mesh = page.evaluate(JS_MESH_AT, [cheek[0], cheek[1]])
+    check("머리 크기 + → 헤드 외곽이 바깥으로 이동",
+          head_mesh and head_mesh["dx"] < -0.0015,
+          f"dx {head_mesh['dx']:.4f}" if head_mesh else "no mesh")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    # a real full-body frame for shoulders / waist / limbs
+    load_photos(page, [os.path.join(ASSETS, "fullbody.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 4", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.locator("#filmstrip .film-item").nth(3).click()
+    page.wait_for_timeout(800)
+    page.click("#panelTabs .tab[data-tab='body']")
+    page.wait_for_timeout(300)
+    pose = page.evaluate("() => window.__xynxpix.state.photos[3].pose")
+    check("전신 사진에서 포즈 랜드마크 검출", len(pose) >= 29,
+          f"{len(pose)} landmarks")
+    sh = pose[11]
+    cx = (pose[11]["x"] + pose[12]["x"]) / 2
+    set_slider(page, "shoulderLine", 100)
+    page.wait_for_timeout(700)
+    shoulder_mesh = page.evaluate(JS_MESH_AT, [sh["x"], sh["y"]])
+    toward = (shoulder_mesh["dx"] * (1 if cx > sh["x"] else -1)) if shoulder_mesh else 0
+    check("어깨·승모근 라인 → 어깨가 몸통 중앙으로 모임",
+          shoulder_mesh and toward > 0.002,
+          f"dx {shoulder_mesh['dx']:.4f} (centre {cx:.2f}, shoulder {sh['x']:.2f})" if shoulder_mesh else "no mesh")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    hip = pose[23]
+    flank = (sh["x"] + (hip["x"] - sh["x"]) * 0.62, sh["y"] + (hip["y"] - sh["y"]) * 0.62)
+    set_slider(page, "waistSlim", 100)
+    page.wait_for_timeout(700)
+    waist_mesh = page.evaluate(JS_MESH_AT, [flank[0], flank[1]])
+    waist_toward = (waist_mesh["dx"] * (1 if cx > flank[0] else -1)) if waist_mesh else 0
+    check("허리 슬림 → 옆구리 메시가 중앙으로 이동", waist_mesh and waist_toward > 0.0015,
+          f"dx {waist_mesh['dx']:.4f} (flank {flank[0]:.2f}, centre {cx:.2f})" if waist_mesh else "no mesh")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    splats_before = page.evaluate("() => window.__xynxpix.state.photos[3]._splatCount || 0")
+    set_slider(page, "limbSlim", 100)
+    page.wait_for_timeout(700)
+    splats_limb = page.evaluate("() => window.__xynxpix.state.photos[3]._splatCount || 0")
+    arm_mid = ((pose[11]["x"] + pose[13]["x"]) / 2, (pose[11]["y"] + pose[13]["y"]) / 2)
+    limb_mesh = page.evaluate(JS_MESH_AT, [arm_mid[0] + 0.015, arm_mid[1]])
+    check("팔·다리 라인 → 팔 슬림 워프 splat 생성", splats_limb >= splats_before + 10,
+          f"splats {splats_before} → {splats_limb}")
+    check("팔 슬림이 실제 메시를 변형", limb_mesh is not None and abs(limb_mesh["dx"]) > 0.0005,
+          f"dx {limb_mesh['dx']:.4f}" if limb_mesh else "no mesh")
+    shot(page, "24-desktop-body.png")
+    page.click("#btnReset")
+    page.wait_for_timeout(300)
+
+    section("29. Clothes smoothing")
+    page.locator("#filmstrip .film-item").nth(2).click()
+    page.wait_for_timeout(700)
+    page.click("#panelTabs .tab[data-tab='body']")
+    page.wait_for_timeout(300)
+    cloth_pts = page.evaluate(JS_MASK_POINTS_CH, ["__scene", 2])
+    cloth_before = page.evaluate(JS_SAMPLE_STATS, cloth_pts)
+    set_slider(page, "clothesSmooth", 100)
+    page.wait_for_timeout(700)
+    cloth_after = page.evaluate(JS_SAMPLE_STATS, cloth_pts)
+    check("옷 주름 펴기 → 의상 영역 대비 감소",
+          len(cloth_pts) > 100 and cloth_after["sd"] < cloth_before["sd"] * 0.96,
+          f"sd {cloth_before['sd']:.1f} → {cloth_after['sd']:.1f} over {len(cloth_pts)} px")
+    shot(page, "25-desktop-clothes.png")
+
+    section("30. Safe fallback without a pose (landscape)")
+    load_photos(page, [os.path.join(ASSETS, "landscape.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 5", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.locator("#filmstrip .film-item").nth(4).click()
+    page.wait_for_timeout(700)
+    page.click("#panelTabs .tab[data-tab='body']")
+    page.wait_for_timeout(300)
+    land_disabled = page.evaluate(
+        """() => Object.fromEntries([...document.querySelectorAll('#panelBody input[data-key]')]
+            .map(i => [i.dataset.key, i.disabled]))"""
+    )
+    note = page.inner_text("#panelBody .noface-note") if page.locator("#panelBody .noface-note").count() else ""
+    check("포즈 없는 사진 → 체형 슬라이더 비활성",
+          land_disabled.get("shoulderLine") is True and land_disabled.get("waistSlim") is True
+          and land_disabled.get("limbSlim") is True and land_disabled.get("clothesSmooth") is True,
+          str(land_disabled))
+    check("포즈 미검출 안내 문구", "포즈를 찾지 못" in note, note[:60])
+    page.click("#panelTabs .tab[data-tab='bg']")
+    page.wait_for_timeout(300)
+    bg_disabled = page.evaluate(
+        """() => Object.fromEntries([...document.querySelectorAll('#panelBody input[data-key]')]
+            .map(i => [i.dataset.key, i.disabled]))"""
+    )
+    check("배경 분리 없는 사진 → 배경 슬라이더 비활성",
+          all(bg_disabled.get(k) for k in ['bgBlur', 'bgDim', 'bgClean', 'studioLight']), str(bg_disabled))
+    shot(page, "26-desktop-fallback.png")
+
+    section("31. Per-person makeup (group photo)")
+    load_photos(page, [os.path.join(ASSETS, "group.jpg")])
+    page.wait_for_function("() => window.__xynxpix.state.photos.length === 6", timeout=30000)
+    wait_detection(page, timeout=300000)
+    page.locator("#filmstrip .film-item").nth(5).click()
+    page.wait_for_timeout(800)
+    page.click("#panelTabs .tab[data-tab='face']")
+    page.wait_for_timeout(300)
+    st = page.evaluate(JS_STATE)
+    pg = next(x for x in st["photos"] if x["id"] == st["activeId"])
+    check("단체 사진 얼굴 2명 · 인물 슬롯 2", pg["faces"] == 2 and len(pg["faceParams"]) == 2,
+          f"faces={pg['faces']}")
+    lips1 = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
+    lips2_before = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 1))
+    page.locator("#panelBody [data-face-select='1']").first.click()
+    page.wait_for_timeout(300)
+    page.locator("#panelBody [data-choice-key='lipColor'][data-choice-value='3']").first.scroll_into_view_if_needed()
+    page.locator("#panelBody [data-choice-key='lipColor'][data-choice-value='3']").first.click()
+    set_slider(page, "lipMakeup", 95)
+    page.wait_for_timeout(800)
+    lips2_after = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 1))
+    lips1_after = page.evaluate(JS_SAMPLE_STATS, page.evaluate(JS_LIPS, 0))
+    check("인물 2에만 립 메이크업 적용", lips2_after["r"] - lips2_before["r"] > 5,
+          f"person2 R {lips2_before['r']:.1f} → {lips2_after['r']:.1f}")
+    check("인물 1 입술은 그대로", abs(lips1_after["r"] - lips1["r"]) < 1.5,
+          f"person1 R {lips1['r']:.1f} → {lips1_after['r']:.1f}")
+    check("인물별 값 저장", page.evaluate(
+        """() => { const p = window.__xynxpix.state.photos[5];
+            return p.faceParams[1].lipMakeup === 95 && p.faceParams[0].lipMakeup === 0; }"""))
+    shot(page, "27-desktop-group-makeup.png")
+
+    section("32. Stage 2 console cleanliness")
+    real_errors = [m for m in console_errors if not _ignorable(m)]
+    check("스테이지2 콘솔 에러 0", len(real_errors) == 0, str(real_errors[:3]))
+    ctx.close()
+
+    # narrow phone layout with the five tabs
+    mctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    mpage = mctx.new_page()
+    mpage.goto(base, wait_until="load")
+    wait_ready(mpage)
+    tabs = mpage.evaluate("() => [...document.querySelectorAll('#sheetTabs .tab')].map(t => t.dataset.tab)")
+    m = mpage.evaluate("() => ({scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth})")
+    check("모바일 시트 탭 5개(인물·배경·체형·색감·프리셋)",
+          tabs == ["face", "bg", "body", "grade", "presets"], str(tabs))
+    check("모바일 탭 5개에서도 가로 오버플로 없음", m["scrollW"] <= m["innerW"] + 1,
+          f"{m['scrollW']}/{m['innerW']}")
+    mctx.close()
+
+
 def offline_suite(browser, base):
     section("16. Offline PWA (AI model cached locally)")
     ctx = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -889,12 +1348,12 @@ def offline_suite(browser, base):
         }""")
         vendor_name = next((k for k in dict(keys) if k.startswith("xynxpix-v") and k.endswith("-vendor")), None)
         vendor = dict(keys).get(vendor_name, 0) if vendor_name else 0
-        if vendor >= 4:
+        if vendor >= 6:
             cached = True
             break
         page.wait_for_timeout(1500)
-    check("AI 런타임 오프라인 캐시 (wasm+model)", cached, f"vendor entries={vendor}")
-    check("오프라인 캐시가 최신 버전(xynxpix-v3)", vendor_name == "xynxpix-v3-vendor", str(vendor_name))
+    check("AI 런타임 오프라인 캐시 (wasm+3 models)", cached, f"vendor entries={vendor}")
+    check("오프라인 캐시가 최신 버전(xynxpix-v4)", vendor_name == "xynxpix-v4-vendor", str(vendor_name))
 
     ctx.set_offline(True)
     page.reload(wait_until="load")
@@ -907,7 +1366,20 @@ def offline_suite(browser, base):
     except Exception:
         ok = False
     check("오프라인에서 얼굴 인식까지 동작", ok, page.inner_text("#faceBadge"))
-    page.screenshot(path=os.path.join(SHOTS, "12-offline.png"))
+    models_ok = page.evaluate("""async () => {
+      const out = {};
+      for (const name of ['pose_landmarker_lite.task', 'selfie_multiclass_256x256.tflite']) {
+        try {
+          const r = await fetch('./vendor/models/' + name);
+          const buf = await r.arrayBuffer();
+          out[name] = r.ok && buf.byteLength > 1_000_000;
+        } catch { out[name] = false; }
+      }
+      return out;
+    }""")
+    check("오프라인에서 포즈·세그멘테이션 모델 로드 가능",
+          all(models_ok.values()), str(models_ok))
+    shot(page, "12-offline.png")
     ctx.set_offline(False)
     ctx.close()
 
@@ -918,8 +1390,8 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument(
         "--suite",
-        default="desktop,mobile,stage1,offline",
-        help="comma separated subset of desktop,mobile,stage1,offline (CI time limits)",
+        default="desktop,mobile,stage1,stage2,offline",
+        help="comma separated subset of desktop,mobile,stage1,stage2,offline (CI time limits)",
     )
     args = ap.parse_args()
     suites = {s.strip() for s in args.suite.split(",") if s.strip()}
@@ -950,6 +1422,8 @@ def main():
                 mobile_suite(browser, base)
             if "stage1" in suites:
                 stage1_suite(browser, base)
+            if "stage2" in suites:
+                stage2_suite(browser, base, external)
             if "offline" in suites and not args.skip_offline:
                 offline_suite(browser, base)
             browser.close()

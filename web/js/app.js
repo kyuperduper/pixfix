@@ -10,7 +10,7 @@ import { XynxPixRenderer, buildUniforms, buildFaceUniforms } from './gl/renderer
 import { buildWarpSplats, buildWarpMesh } from './core/warp.js';
 import {
   normalizeParams, defaultParams, PARAM_META, SLIDER_GROUPS,
-  changedCount, FACE_KEYS, pickFaceParams, mergeFaceParams,
+  changedCount, FACE_KEYS, WARP_KEYS, pickFaceParams, mergeFaceParams,
 } from './core/adjustments.js';
 import { createDocumentHistory } from './core/history.js';
 import {
@@ -18,7 +18,11 @@ import {
 } from './core/project.js';
 import { resolvePreset, getPreset } from './core/presets.js';
 import { FaceDetector, sortFacesByArea } from './face/detector.js';
-import { renderMaskCanvas, blankMaskCanvas } from './face/masks.js';
+import { PoseEstimator } from './face/pose.js';
+import { PersonSegmenter } from './face/segmenter.js';
+import { hasUsablePose } from './core/body.js';
+import { buildBodyAndHeadSplats } from './core/body.js';
+import { renderMaskCanvas, renderSceneMask, blankMaskCanvas } from './face/masks.js';
 import { Controls } from './ui/controls.js';
 import { snapshotDocument, normalizeDocument } from './core/doc_state.js';
 import {
@@ -31,8 +35,8 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const WARP_KEYS = ['jawline', 'faceWidth', 'eyeSize', 'noseWidth', 'smile', 'forehead', 'doubleChin'];
 const FACE_KEY_SET = new Set(FACE_KEYS);
+const WARP_KEY_SET = new Set(WARP_KEYS);
 
 const state = {
   photos: [],
@@ -44,7 +48,11 @@ const state = {
   spotMode: false,
   spotSize: DEFAULT_SPOT_RADIUS,
   detector: new FaceDetector(),
+  poseEstimator: new PoseEstimator(),
+  segmenter: new PersonSegmenter(),
   detectorState: 'idle',
+  poseState: 'idle',
+  segmentState: 'idle',
   detectorError: null,
   busy: 0,
   exportFormat: 'jpeg',
@@ -84,9 +92,11 @@ function makeThumb(bitmap, size = 160) {
 function warpSignature(photo) {
   if (!photo) return '';
   const faces = (photo.faceParams || [])
-    .map((f) => WARP_KEYS.map((k) => Math.round(f[k] || 0)).join(','))
+    .map((f) => WARP_KEYS.filter((k) => FACE_KEYS.includes(k)).map((k) => Math.round(f[k] || 0)).join(','))
     .join(';');
-  return `${faces}|${photo.faces.length}|${photo.warpEpoch || 0}`;
+  const globals = WARP_KEYS.filter((k) => !FACE_KEYS.includes(k))
+    .map((k) => Math.round(photo.params?.[k] || 0)).join(',');
+  return `${faces}|${photo.faces.length}|${photo.warpEpoch || 0}|${globals}|${photo.hasPose ? 1 : 0}`;
 }
 
 /** Down-scaled histogram statistics used by the one-click auto preset. */
@@ -236,7 +246,19 @@ async function loadSample() {
 function uploadMask(photo) {
   if (!renderer || !photo) return;
   const mask = photo.maskCanvas || blankMaskCanvas();
-  renderer.setMaskTexture(mask, mask.__under || mask, mask.__wrinkle || mask, mask.__index || mask);
+  renderer.setMaskTexture(
+    mask, mask.__under || mask, mask.__wrinkle || mask, mask.__index || mask,
+    mask.__makeup || mask, mask.__detail || mask, mask.__scene || mask,
+  );
+}
+
+/** Which AI signals this photo actually has (drives slider enablement). */
+function capabilities(photo) {
+  return {
+    face: !!photo?.hasFace,
+    pose: !!photo?.hasPose,
+    matte: !!photo?.hasMatte,
+  };
 }
 
 function uploadSource(photo) {
@@ -252,10 +274,46 @@ function rebuildHealed(photo) {
 }
 
 /* ------------------------------------------------------------ detection */
+function cropCanvas(source, x0, y0, x1, y1) {
+  const sw = Math.max(1, Math.round((x1 - x0) * source.width));
+  const sh = Math.max(1, Math.round((y1 - y0) * source.height));
+  const c = document.createElement('canvas');
+  c.width = sw;
+  c.height = sh;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, x0 * source.width, y0 * source.height, sw, sh, 0, 0, sw, sh);
+  return c;
+}
+
+/**
+ * A small face inside a full-body frame is often missed at full size, so when
+ * the pose found a head we look again at a crop around it and map the landmarks
+ * back into image coordinates.
+ */
+async function retryFaceOnHeadCrop(photo) {
+  const nose = photo.pose?.[0];
+  if (!nose || !Number.isFinite(nose.x) || !Number.isFinite(nose.y)) return [];
+  const halfW = 0.26;
+  const x0 = Math.max(0, Math.min(1, nose.x - halfW));
+  const x1 = Math.max(0, Math.min(1, nose.x + halfW));
+  const y0 = Math.max(0, Math.min(1, nose.y - halfW * 0.95));
+  const y1 = Math.max(0, Math.min(1, nose.y + halfW * 1.15));
+  if (x1 - x0 < 0.05 || y1 - y0 < 0.05) return [];
+  const canvas = cropCanvas(photo.bitmap, x0, y0, x1, y1);
+  const { faces } = await state.detector.detect(canvas);
+  const mapped = faces.map((f) => f.map((p) => ({
+    x: x0 + p.x * (x1 - x0), y: y0 + p.y * (y1 - y0), z: p.z || 0,
+  })));
+  return sortFacesByArea(mapped);
+}
+
 async function queueDetection(photo) {
   photo.detecting = true;
   updateBadge();
   renderFilmstrip();
+
+  // --- 1) face landmarks ---
   try {
     state.detectorState = 'loading';
     updateBadge();
@@ -268,16 +326,11 @@ async function queueDetection(photo) {
     photo.hasFace = sorted.length > 0;
     photo.detectorDelegate = state.detector.delegate;
     photo.detectMs = state.detector.lastDetectMs;
-    photo.maskCanvas = sorted.length ? renderMaskCanvas(sorted) : blankMaskCanvas();
     photo.faceParams = normalizeFaceParamsList(
       photo.faceParams, faceSlots(sorted.length), photo.params,
     );
     photo.activeFace = Math.min(photo.activeFace || 0, photo.faceParams.length - 1);
     photo.params = mergeFaceParams(photo.params, photo.faceParams[photo.activeFace]);
-    photo.warpEpoch++;
-    photo.detecting = false;
-    photo.params = normalizeParams(photo.params);
-    photo.history.reset(snapshotDocument(photo));
   } catch (err) {
     console.error('face detection failed', err);
     state.detectorState = 'failed';
@@ -285,9 +338,76 @@ async function queueDetection(photo) {
     photo.faces = [];
     photo.faceCount = 0;
     photo.hasFace = false;
-    photo.detecting = false;
-    photo.maskCanvas = blankMaskCanvas();
   }
+
+  // --- 2) full-body pose (body shape tools) ---
+  photo.pose = [];
+  photo.hasPose = false;
+  try {
+    state.poseState = state.poseEstimator.ready ? 'ready' : 'loading';
+    await state.poseEstimator.init();
+    state.poseState = 'ready';
+    const { landmarks, visible } = await state.poseEstimator.detect(photo.bitmap);
+    photo.pose = landmarks;
+    photo.poseVisible = visible;
+    photo.hasPose = hasUsablePose(landmarks);
+    photo.poseMs = state.poseEstimator.lastDetectMs;
+  } catch (err) {
+    console.warn('pose detection failed', err);
+    state.poseState = 'failed';
+    photo.pose = [];
+    photo.hasPose = false;
+  }
+
+  // --- 2b) a small face in a full-body frame: retry around the pose's head ---
+  if (!photo.faces.length && photo.hasPose) {
+    try {
+      const retried = await retryFaceOnHeadCrop(photo);
+      if (retried.length) {
+        photo.faces = retried;
+        photo.faceCount = retried.length;
+        photo.hasFace = true;
+        photo.faceDetectCrop = true;
+        photo.faceParams = normalizeFaceParamsList(
+          photo.faceParams, faceSlots(retried.length), photo.params,
+        );
+        photo.activeFace = Math.min(photo.activeFace || 0, photo.faceParams.length - 1);
+        photo.params = mergeFaceParams(photo.params, photo.faceParams[photo.activeFace]);
+        state.detectorState = 'ready';
+      }
+    } catch (err) {
+      console.warn('head-crop face retry failed', err);
+    }
+  }
+
+  // --- 3) person / background segmentation (soft matte + clothes) ---
+  photo.seg = null;
+  photo.hasMatte = false;
+  photo.sceneCanvas = null;
+  try {
+    state.segmentState = state.segmenter.ready ? 'ready' : 'loading';
+    await state.segmenter.init();
+    state.segmentState = 'ready';
+    const seg = await state.segmenter.segment(photo.bitmap);
+    photo.seg = seg;
+    photo.hasMatte = !!seg;
+    photo.segMs = state.segmenter.lastDetectMs;
+    photo.sceneCanvas = seg ? renderSceneMask(seg) : null;
+  } catch (err) {
+    console.warn('segmentation failed', err);
+    state.segmentState = 'failed';
+    photo.seg = null;
+    photo.hasMatte = false;
+  }
+
+  // --- 4) masks ---
+  photo.maskCanvas = photo.faces.length ? renderMaskCanvas(photo.faces) : blankMaskCanvas();
+  if (photo.sceneCanvas) photo.maskCanvas.__scene = photo.sceneCanvas;
+  photo.warpEpoch++;
+  photo.detecting = false;
+  photo.params = normalizeParams(photo.params);
+  photo.history.reset(snapshotDocument(photo));
+
   if (state.activeId === photo.id) {
     uploadMask(photo);
     invalidateWarp();
@@ -305,7 +425,10 @@ function meshFor(photo, cols) {
   const sig = warpSignature(photo);
   const key = `${sig}|${cols}`;
   if (photo._meshKey === key && photo._mesh) return photo._mesh;
-  const splats = buildWarpSplats(photo.faces, photo.faceParams || []);
+  const splats = [
+    ...buildWarpSplats(photo.faces, photo.faceParams || []),
+    ...buildBodyAndHeadSplats(photo.faces, photo.params, photo.pose),
+  ];
   const mesh = buildWarpMesh(splats, { cols, rows: cols, margin: 0.02 });
   photo._meshKey = key;
   photo._mesh = mesh;
@@ -465,14 +588,21 @@ function updateBadge() {
     badge.dataset.state = 'loading';
     badge.textContent = state.detectorState === 'loading' && !state.detector.ready
       ? 'AI 모델 불러오는 중…'
-      : '얼굴 랜드마크 인식 중…';
+      : '얼굴·포즈·배경 분석 중…';
     return;
   }
+  const extra = [];
+  if (photo.hasPose) extra.push('포즈 인식');
+  if (photo.hasMatte) extra.push('배경 분리');
+  const tail = extra.length ? ` · ${extra.join(' · ')}` : '';
   if (photo.faceCount > 0) {
     badge.dataset.state = 'face';
-    badge.textContent = photo.faceCount > 1
+    badge.textContent = (photo.faceCount > 1
       ? `얼굴 ${photo.faceCount}명 인식 · 인물별 보정`
-      : '얼굴 1명 인식 · 피부·눈·치아 마스크 적용';
+      : '얼굴 1명 인식 · 피부·눈·치아 마스크 적용') + tail;
+  } else if (photo.hasPose) {
+    badge.dataset.state = 'face';
+    badge.textContent = `얼굴 미검출 · 전신 포즈 인식${photo.hasMatte ? ' · 배경 분리' : ''}`;
   } else {
     badge.dataset.state = 'noface';
     badge.textContent = state.detectorState === 'failed'
@@ -520,6 +650,8 @@ function updateMeta() {
     `${photo.width} × ${photo.height}px`,
     people ? `얼굴 ${people}명` : '얼굴 없음',
   ];
+  if (photo.hasPose) infoParts.push('포즈 인식');
+  if (photo.hasMatte) infoParts.push('배경 분리');
   if (people > 1) infoParts.push(`인물 ${photo.activeFace + 1} 선택`);
   if (photo.spots?.length) infoParts.push(`스팟 ${photo.spots.length}개`);
   infoParts.push(changed || faces ? '보정 적용' : '보정 없음');
@@ -533,8 +665,9 @@ function updateMeta() {
 
 function syncControls() {
   const photo = activePhoto();
+  const caps = capabilities(photo);
   for (const c of controls) {
-    c.setPhoto(photo, { warpEnabled: !!photo?.hasFace });
+    c.setPhoto(photo, { warpEnabled: !!photo?.hasFace, caps });
     if (photo) c.syncValues(photo.params);
   }
   updateSpotUi();
@@ -794,6 +927,16 @@ function onSliderReset(key) {
   onSliderInput(key, meta.def);
   onSliderCommit(key, meta.def);
   for (const c of controls) c.syncValues(activePhoto().params);
+}
+
+/** Colour / direction choice (lip colour, blush tone, studio light direction). */
+function onChoice(key, value) {
+  const photo = activePhoto();
+  if (!photo) return;
+  applyParams({ [key]: value });
+  const meta = PARAM_META[key];
+  const label = meta?.choices?.find((c) => c.value === Math.round(value))?.label;
+  if (label) toast(`${meta.label}: ${label}`);
 }
 
 function undo() {
@@ -1191,6 +1334,7 @@ function boot() {
     onSliderInput,
     onSliderCommit,
     onSliderReset,
+    onChoice,
     onPreset: applyPreset,
     onResetGroup: resetGroup,
     onSpotToggle: () => setSpotMode(!state.spotMode),
@@ -1211,7 +1355,7 @@ function boot() {
   updateBadge();
   updateMeta();
 
-  // warm up the local AI model in the background (no user photo needed)
+  // warm up the local AI models in the background (no user photo needed)
   state.detectorState = 'loading';
   state.detector.init().then(() => {
     state.detectorState = 'ready';
@@ -1222,6 +1366,12 @@ function boot() {
     console.warn('AI model unavailable', state.detectorError);
     updateBadge();
   });
+  state.poseState = 'loading';
+  state.poseEstimator.init().then(() => { state.poseState = 'ready'; })
+    .catch((err) => { state.poseState = 'failed'; console.warn('pose model unavailable', err); });
+  state.segmentState = 'loading';
+  state.segmenter.init().then(() => { state.segmentState = 'ready'; })
+    .catch((err) => { state.segmentState = 'failed'; console.warn('segmenter model unavailable', err); });
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
@@ -1234,7 +1384,7 @@ function boot() {
   document.body.dataset.ready = '1';
   window.__xynxpix = {
     state, renderer, view, applyPreset, setCompare, setSplit, addFiles, runExport,
-    selectFace, setSpotMode, addSpotAt, clearSpots, setSpotSize,
+    selectFace, setSpotMode, addSpotAt, clearSpots, setSpotSize, capabilities,
   };
 }
 

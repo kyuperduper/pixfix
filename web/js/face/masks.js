@@ -1,13 +1,19 @@
 /**
- * Canvas rasterizer for the auto face-part masks.
+ * Canvas rasterizer for the auto masks.
+ *
  * Produces a size×size RGBA canvas where
  *   R = skin (eyes/brows/lips removed, neck included), G = eyes, B = teeth, A = 255
  * and companion canvases:
  *   __under   R = under-eye, G = under-chin shadow
- *   __wrinkle R = nasolabial, G = eye wrinkles, B = neck wrinkles, A = 255
+ *   __wrinkle R = nasolabial, G = eye wrinkles, B = neck wrinkles
+ *   __makeup  R = lips, G = blush, B = eyelid shadow
+ *   __detail  R = stray-hair ring, G = glasses lens, B = lash line
+ *   __scene   R = person matte, G = hair, B = clothes (person segmentation)
  *   __index   R = per-person index code (0 = none, (i+1)/16), G/B = 0, A = 255
  */
-import { buildMaskShapes, buildMaskShapesForFaces, expandPolygon } from '../core/mask_shapes.js';
+import {
+  buildMaskShapes, buildMaskShapesForFaces, expandPolygon,
+} from '../core/mask_shapes.js';
 
 export const MASK_SIZE = 512;
 export const FACE_INDEX_STEPS = 16;
@@ -70,7 +76,8 @@ function packChannels(size, channels) {
     img.data[i] = sources[0] ? sources[0][i] : 0;
     img.data[i + 1] = sources[1] ? sources[1][i] : 0;
     img.data[i + 2] = sources[2] ? sources[2][i] : 0;
-    img.data[i + 3] = 255;
+    img.data[i + 3] = sources[3] ? sources[3][i] : 0;
+    if (!sources[3]) img.data[i + 3] = 255;
   }
   octx.putImageData(img, 0, 0);
   return out;
@@ -82,14 +89,15 @@ function packChannels(size, channels) {
  */
 export function renderMaskCanvas(faces, size = MASK_SIZE) {
   const list = (faces || []).filter((f) => Array.isArray(f) && f.length >= 400);
+  const shapesList = list.map((lm) => buildMaskShapes(lm));
   const shapes = buildMaskShapesForFaces(list);
-  const perFace = list.map((lm) => {
-    const s = buildMaskShapes(lm);
-    return {
-      skinExpanded: expandPolygon(s.skin, 1.12),
-      neck: s.neck && s.neck.length ? [s.neck] : [],
-    };
-  });
+  const perFace = shapesList.map((s) => ({
+    skinExpanded: expandPolygon(s.skin, 1.12),
+    neck: s.neck && s.neck.length ? [s.neck] : [],
+    strayRing: s.strayRing && s.strayRing.length ? [s.strayRing] : [],
+    glasses: s.glasses || [],
+    glassesBridge: s.glassesBridge && s.glassesBridge.length ? [s.glassesBridge] : [],
+  }));
 
   const skinC = channel(size, (ctx, s) => {
     for (const poly of shapes.skin) {
@@ -144,18 +152,70 @@ export function renderMaskCanvas(faces, size = MASK_SIZE) {
   }, size * 0.006);
   out.__wrinkle = packChannels(size, [nasoC, eyeWrinkleC, neckWrinkleC]);
 
-  // per-person index (one flat gray value per face region, includes neck + features)
+  // makeup: lips (R), blush (G), eyelid shadow (B)
+  const lipsC = channel(size, (ctx, s) => {
+    for (const poly of shapes.lips || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.003);
+  const blushC = channel(size, (ctx, s) => {
+    fillEllipses(ctx, shapes.blush, s);
+  }, size * 0.018);
+  const eyelidC = channel(size, (ctx, s) => {
+    for (const poly of shapes.eyelid || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.005);
+  out.__makeup = packChannels(size, [lipsC, blushC, eyelidC]);
+
+  // detail: stray hair ring (R), glasses lens + bridge (G), lash line (B)
+  const strayC = channel(size, (ctx, s) => {
+    for (const poly of shapes.strayRing || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.004);
+  const glassesC = channel(size, (ctx, s) => {
+    fillEllipses(ctx, shapes.glasses, s);
+    // the bridge glints far less than the lenses: half-weight mask
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    for (const poly of shapes.glassesBridge || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.006);
+  const lashC = channel(size, (ctx, s) => {
+    for (const poly of shapes.lash || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.002);
+  out.__detail = packChannels(size, [strayC, glassesC, lashC]);
+
+  // per-person index (one flat gray value per face region, includes neck + the
+  // outside-the-oval hair ring and glasses lens so those tools stay per person).
+  // Rings/glasses go first, faces and necks on top, so a neighbour's hair ring
+  // can never steal the skin region of another person.
   const indexCanvas = canvas(size);
   const ictx = indexCanvas.getContext('2d', { willReadFrequently: true });
   ictx.fillStyle = '#000';
   ictx.fillRect(0, 0, size, size);
-  list.forEach((lm, i) => {
-    const s = perFace[i];
+  const fillFaceValue = (i, draw) => {
     const value = Math.min(255, (i + 1) * FACE_INDEX_STEPS);
     ictx.fillStyle = `rgb(${value},${value},${value})`;
-    for (const poly of [s.skinExpanded, ...s.neck]) {
-      if (tracePolygon(ictx, poly, size)) ictx.fill();
-    }
+    draw();
+  };
+  perFace.forEach((s, i) => {
+    fillFaceValue(i, () => {
+      for (const poly of [...s.strayRing, ...s.glassesBridge]) {
+        if (tracePolygon(ictx, poly, size)) ictx.fill();
+      }
+      fillEllipses(ictx, s.glasses, size);
+    });
+  });
+  perFace.forEach((s, i) => {
+    fillFaceValue(i, () => {
+      for (const poly of [s.skinExpanded, ...s.neck]) {
+        if (tracePolygon(ictx, poly, size)) ictx.fill();
+      }
+    });
   });
   out.__index = packChannels(size, [indexCanvas]);
 
@@ -170,6 +230,42 @@ export function blankMaskCanvas(size = MASK_SIZE) {
   ctx.fillRect(0, 0, size, size);
   c.__under = c;
   c.__wrinkle = c;
+  c.__makeup = c;
+  c.__detail = c;
+  c.__scene = c;
   c.__index = c;
   return c;
+}
+
+/**
+ * Pack a person segmentation into a scene mask canvas.
+ * @param {{width:number,height:number,person:Float32Array,hair:Float32Array,clothes:Float32Array}} seg
+ *        channels hold 0..1 coverage at the segmenter's native resolution
+ * @param {number} size output size
+ */
+export function renderSceneMask(seg, size = MASK_SIZE) {
+  if (!seg || !seg.width || !seg.height || !seg.person) return null;
+  const small = canvas(seg.width);
+  small.width = seg.width;
+  small.height = seg.height;
+  const sctx = small.getContext('2d', { willReadFrequently: true });
+  const img = sctx.createImageData(seg.width, seg.height);
+  const n = seg.width * seg.height;
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    img.data[o] = Math.round(255 * Math.max(0, Math.min(1, seg.person[i] || 0)));
+    img.data[o + 1] = Math.round(255 * Math.max(0, Math.min(1, seg.hair?.[i] || 0)));
+    img.data[o + 2] = Math.round(255 * Math.max(0, Math.min(1, seg.clothes?.[i] || 0)));
+    img.data[o + 3] = 255;
+  }
+  sctx.putImageData(img, 0, 0);
+
+  const out = canvas(size);
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = 'high';
+  octx.fillStyle = '#000';
+  octx.fillRect(0, 0, size, size);
+  octx.drawImage(small, 0, 0, size, size);
+  return out;
 }

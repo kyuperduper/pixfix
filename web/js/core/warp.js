@@ -234,6 +234,12 @@ export function sampleDisplacement(splats, x, y, maxShift = 0.05) {
     const d2 = nx * nx + ny * ny;
     if (d2 > 9) continue;
     const w = Math.exp(-1.6 * d2);
+    if (s.scale) {
+      // radial scale around (x, y): parts away from the centre move outward
+      dx += (x - s.x) * s.scale * w;
+      dy += (y - s.y) * s.scale * w;
+      continue;
+    }
     dx += s.dx * w;
     dy += s.dy * w;
   }

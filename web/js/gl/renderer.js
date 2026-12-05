@@ -11,6 +11,7 @@
 import {
   FULLSCREEN_VERT, MESH_VERT, MESH_FRAG, BLUR_FRAG, COMPOSITE_FRAG,
 } from './shaders.js';
+import { LIP_COLORS, BLUSH_TONES, paletteFloat32 } from '../core/palette.js';
 
 function compile(gl, type, source) {
   const sh = gl.createShader(type);
@@ -77,10 +78,13 @@ function makeTarget(gl, w, h) {
 
 const UNIFORM_NAMES = [
   'uWarp', 'uBlur', 'uBlurWide', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx', 'uSrc',
+  'uMakeup', 'uDetail', 'uScene',
   'uTexel', 'uSize', 'uSplit', 'uShowOrig', 'uSeed',
   'uExposure', 'uContrast', 'uHighlights', 'uShadows', 'uTemp', 'uTint', 'uSat',
   'uClarity', 'uVignette', 'uGrain',
-  'uFaceA', 'uFaceB', 'uFaceC', 'uFaceD',
+  'uBgBlur', 'uBgDim', 'uBgClean', 'uStudioLight', 'uStudioDir', 'uClothesSmooth',
+  'uFaceA', 'uFaceB', 'uFaceC', 'uFaceD', 'uFaceE', 'uFaceF',
+  'uLipPalette', 'uBlushPalette',
 ];
 
 export const MAX_FACES = 6;
@@ -91,19 +95,24 @@ function emptyFaceUniforms() {
     b: new Float32Array(MAX_FACES * 4),
     c: new Float32Array(MAX_FACES * 4),
     d: new Float32Array(MAX_FACES * 4),
+    e: new Float32Array(MAX_FACES * 4),
+    f: new Float32Array(MAX_FACES * 4),
   };
 }
 
 /**
- * Pack one parameter set per person into the four vec4 arrays the shader uses.
+ * Pack one parameter set per person into the six vec4 arrays the shader uses.
  * A = smooth, texture, tone, redness
  * B = dark circles, eye brightness, eye clarity, teeth
  * C = blemish, nasolabial, eye wrinkles, neck wrinkles
  * D = double chin, spare x3
+ * E = lip colour index, lip makeup, blush, blush tone index
+ * F = eye shadow, lash line, stray hair, glasses glare
  */
 export function buildFaceUniforms(faceParamsList = []) {
   const out = emptyFaceUniforms();
   const n = (v) => Math.max(0, Math.min(1, (Number(v) || 0) / 100));
+  const idx = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
   for (let i = 0; i < MAX_FACES; i++) {
     const p = faceParamsList[i] || {};
     out.a[i * 4 + 0] = n(p.skinSmooth);
@@ -119,6 +128,14 @@ export function buildFaceUniforms(faceParamsList = []) {
     out.c[i * 4 + 2] = n(p.eyeWrinkles);
     out.c[i * 4 + 3] = n(p.neckWrinkles);
     out.d[i * 4 + 0] = n(p.doubleChin);
+    out.e[i * 4 + 0] = idx(p.lipColor, LIP_COLORS.length - 1);
+    out.e[i * 4 + 1] = n(p.lipMakeup);
+    out.e[i * 4 + 2] = n(p.blush);
+    out.e[i * 4 + 3] = idx(p.blushTone, BLUSH_TONES.length - 1);
+    out.f[i * 4 + 0] = n(p.eyeMakeup);
+    out.f[i * 4 + 1] = n(p.lashLine);
+    out.f[i * 4 + 2] = n(p.strayHair);
+    out.f[i * 4 + 3] = n(p.glassesGlare);
   }
   return out;
 }
@@ -142,8 +159,13 @@ export class XynxPixRenderer {
     this.maskTex = makeTexture(gl);
     this.underTex = makeTexture(gl);
     this.wrinkleTex = makeTexture(gl);
+    this.makeupTex = makeTexture(gl);
+    this.detailTex = makeTexture(gl);
+    this.sceneTex = makeTexture(gl);
     this.faceIdxTex = makeTexture(gl);
     this.faceUniforms = emptyFaceUniforms();
+    this.lipPalette = paletteFloat32(LIP_COLORS);
+    this.blushPalette = paletteFloat32(BLUSH_TONES);
     this.warpTarget = null;
     this.blurTarget = null;
     this.blurWideTarget = null;
@@ -190,8 +212,11 @@ export class XynxPixRenderer {
    * @param {HTMLCanvasElement} under   R under-eye, G under-chin shadow
    * @param {HTMLCanvasElement} [wrinkle] R nasolabial, G eye wrinkles, B neck wrinkles
    * @param {HTMLCanvasElement} [faceIdx] per-person index code
+   * @param {HTMLCanvasElement} [makeup] R lips, G blush, B eyelid
+   * @param {HTMLCanvasElement} [detail] R stray hair, G glasses, B lash line
+   * @param {HTMLCanvasElement} [scene]  R person matte, G hair, B clothes
    */
-  setMaskTexture(source, under, wrinkle, faceIdx) {
+  setMaskTexture(source, under, wrinkle, faceIdx, makeup, detail, scene) {
     const gl = this.gl;
     if (!gl || !source) return;
     const upload = (tex, canvas) => {
@@ -204,6 +229,9 @@ export class XynxPixRenderer {
     upload(this.underTex, under || source);
     upload(this.wrinkleTex, wrinkle || source);
     upload(this.faceIdxTex, faceIdx || source);
+    upload(this.makeupTex, makeup || source);
+    upload(this.detailTex, detail || source);
+    upload(this.sceneTex, scene || source);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
   }
 
@@ -352,10 +380,23 @@ export class XynxPixRenderer {
     gl.activeTexture(gl.TEXTURE7);
     gl.bindTexture(gl.TEXTURE_2D, this.blurWideTarget.tex);
     gl.uniform1i(u.uBlurWide, 7);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.makeupTex);
+    gl.uniform1i(u.uMakeup, 8);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.detailTex);
+    gl.uniform1i(u.uDetail, 9);
+    gl.activeTexture(gl.TEXTURE10);
+    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.uniform1i(u.uScene, 10);
     if (u.uFaceA) gl.uniform4fv(u.uFaceA, this.faceUniforms.a);
     if (u.uFaceB) gl.uniform4fv(u.uFaceB, this.faceUniforms.b);
     if (u.uFaceC) gl.uniform4fv(u.uFaceC, this.faceUniforms.c);
     if (u.uFaceD) gl.uniform4fv(u.uFaceD, this.faceUniforms.d);
+    if (u.uFaceE) gl.uniform4fv(u.uFaceE, this.faceUniforms.e);
+    if (u.uFaceF) gl.uniform4fv(u.uFaceF, this.faceUniforms.f);
+    if (u.uLipPalette) gl.uniform3fv(u.uLipPalette, this.lipPalette);
+    if (u.uBlushPalette) gl.uniform3fv(u.uBlushPalette, this.blushPalette);
 
     gl.uniform2f(u.uTexel, 1 / this.width, 1 / this.height);
     gl.uniform2f(u.uSize, this.width, this.height);
@@ -401,6 +442,9 @@ export class XynxPixRenderer {
     gl.deleteTexture(this.maskTex);
     gl.deleteTexture(this.underTex);
     gl.deleteTexture(this.wrinkleTex);
+    gl.deleteTexture(this.makeupTex);
+    gl.deleteTexture(this.detailTex);
+    gl.deleteTexture(this.sceneTex);
     gl.deleteTexture(this.faceIdxTex);
     gl.deleteBuffer(this.quadBuf);
     gl.deleteBuffer(this.meshBuf);
@@ -412,7 +456,7 @@ export class XynxPixRenderer {
   }
 }
 
-/** Map 0..100 style parameters to normalized global grade uniforms. */
+/** Map 0..100 style parameters to normalized global uniforms. */
 export function buildUniforms(params = {}) {
   const n = (v) => (Number(v) || 0) / 100;
   return {
@@ -426,5 +470,11 @@ export function buildUniforms(params = {}) {
     clarity: n(params.clarity),
     vignette: Math.max(0, n(params.vignette)),
     grain: Math.max(0, n(params.grain)),
+    bgBlur: Math.max(0, n(params.bgBlur)),
+    bgDim: Math.max(0, n(params.bgDim)),
+    bgClean: Math.max(0, n(params.bgClean)),
+    studioLight: Math.max(0, n(params.studioLight)),
+    studioDir: Math.max(0, Math.min(2, Math.round(Number(params.studioDir) || 0))),
+    clothesSmooth: Math.max(0, n(params.clothesSmooth)),
   };
 }

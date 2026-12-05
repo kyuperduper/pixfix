@@ -1,10 +1,27 @@
 /**
  * Adjustment parameter schema + (de)serialization.
  * Pure module — imported by the UI and by node unit tests.
+ *
+ * Sliders are grouped into panel tabs. Each slider declares which AI signal it
+ * needs (`needs`: face / pose / matte) so the UI can disable it safely when a
+ * photo has no face, no pose or no background matte.
  */
+import { LIP_COLORS, BLUSH_TONES, STUDIO_DIRECTIONS } from './palette.js';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const SERIAL_PREFIX = 'PXF1:';
+
+const choice = (key, label, labels, needs = 'face') => ({
+  key,
+  label,
+  min: 0,
+  max: Math.max(0, labels.length - 1),
+  def: 0,
+  step: 1,
+  kind: 'choice',
+  needs,
+  choices: labels.map((name, i) => ({ value: i, label: name })),
+});
 
 /** Slider metadata: drives the UI panel, clamping and defaults. */
 export const SLIDER_GROUPS = [
@@ -14,13 +31,13 @@ export const SLIDER_GROUPS = [
     title: '얼굴형',
     hint: '랜드마크 메시 워프로 형태만 조정합니다',
     sliders: [
-      { key: 'jawline', label: '턱선 (V라인)', min: 0, max: 100, def: 0, warp: true },
-      { key: 'faceWidth', label: '얼굴 폭·광대', min: 0, max: 100, def: 0, warp: true },
-      { key: 'eyeSize', label: '눈 크기', min: 0, max: 100, def: 0, warp: true },
-      { key: 'noseWidth', label: '코 폭', min: 0, max: 100, def: 0, warp: true },
-      { key: 'smile', label: '입꼬리 미소', min: 0, max: 100, def: 0, warp: true },
-      { key: 'forehead', label: '이마 비율', min: -100, max: 100, def: 0, warp: true },
-      { key: 'doubleChin', label: '이중턱 정리', min: 0, max: 100, def: 0, warp: true },
+      { key: 'jawline', label: '턱선 (V라인)', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'faceWidth', label: '얼굴 폭·광대', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'eyeSize', label: '눈 크기', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'noseWidth', label: '코 폭', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'smile', label: '입꼬리 미소', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'forehead', label: '이마 비율', min: -100, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'doubleChin', label: '이중턱 정리', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
     ],
   },
   {
@@ -29,12 +46,12 @@ export const SLIDER_GROUPS = [
     title: '피부',
     hint: '자동 피부 마스크 안에서만 적용됩니다',
     sliders: [
-      { key: 'skinSmooth', label: '피부 매끈함', min: 0, max: 100, def: 0 },
-      { key: 'skinTexture', label: '질감 유지', min: 0, max: 100, def: 55 },
-      { key: 'skinTone', label: '피부 톤 균일화', min: 0, max: 100, def: 0 },
-      { key: 'redness', label: '홍조 완화', min: 0, max: 100, def: 0 },
-      { key: 'darkCircles', label: '다크서클 완화', min: 0, max: 100, def: 0 },
-      { key: 'blemishRemove', label: '잡티·스팟 제거', min: 0, max: 100, def: 0 },
+      { key: 'skinSmooth', label: '피부 매끈함', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'skinTexture', label: '질감 유지', min: 0, max: 100, def: 55, needs: 'face' },
+      { key: 'skinTone', label: '피부 톤 균일화', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'redness', label: '홍조 완화', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'darkCircles', label: '다크서클 완화', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'blemishRemove', label: '잡티·스팟 제거', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
@@ -43,9 +60,9 @@ export const SLIDER_GROUPS = [
     title: '주름',
     hint: '랜드마크 영역의 깊은 주름 선만 완화하고 피부 결은 남깁니다',
     sliders: [
-      { key: 'nasolabial', label: '팔자주름', min: 0, max: 100, def: 0 },
-      { key: 'eyeWrinkles', label: '눈가·미간 주름', min: 0, max: 100, def: 0 },
-      { key: 'neckWrinkles', label: '목주름', min: 0, max: 100, def: 0 },
+      { key: 'nasolabial', label: '팔자주름', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'eyeWrinkles', label: '눈가·미간 주름', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'neckWrinkles', label: '목주름', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
@@ -54,9 +71,75 @@ export const SLIDER_GROUPS = [
     title: '눈·입',
     hint: '눈동자와 치아는 자동 마스크로 인식됩니다',
     sliders: [
-      { key: 'eyeBrighten', label: '눈동자 밝기', min: 0, max: 100, def: 0 },
-      { key: 'eyeClarity', label: '눈 선명도', min: 0, max: 100, def: 0 },
-      { key: 'teethWhite', label: '치아 미백', min: 0, max: 100, def: 0 },
+      { key: 'eyeBrighten', label: '눈동자 밝기', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'eyeClarity', label: '눈 선명도', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'teethWhite', label: '치아 미백', min: 0, max: 100, def: 0, needs: 'face' },
+    ],
+  },
+  {
+    id: 'makeup',
+    tab: 'face',
+    title: '메이크업',
+    hint: '랜드마크 마스크로 입술·볼·눈꺼풀에만 색을 올리고 질감은 남깁니다',
+    sliders: [
+      choice('lipColor', '립 컬러', LIP_COLORS.map((c) => c.name)),
+      { key: 'lipMakeup', label: '립 메이크업', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'blush', label: '블러셔', min: 0, max: 100, def: 0, needs: 'face' },
+      choice('blushTone', '블러셔 톤', BLUSH_TONES.map((c) => c.name)),
+      { key: 'eyeMakeup', label: '아이 섀도우', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'lashLine', label: '속눈썹 라인', min: 0, max: 100, def: 0, needs: 'face' },
+    ],
+  },
+  {
+    id: 'hair',
+    tab: 'face',
+    title: '헤어 · 안경',
+    hint: '얼굴 외곽으로 흩어진 잔머리와 안경 렌즈의 반사만 골라 완화합니다',
+    sliders: [
+      { key: 'strayHair', label: '잔머리 정리', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'glassesGlare', label: '안경 반사 제거', min: 0, max: 100, def: 0, needs: 'face' },
+    ],
+  },
+  {
+    id: 'bg',
+    tab: 'bg',
+    title: '배경 분리',
+    hint: '인물/배경 세그멘테이션 매트로 배경만 흐리게 · 톤 정리합니다',
+    sliders: [
+      { key: 'bgBlur', label: '배경 흐림 (보케)', min: 0, max: 100, def: 0, needs: 'matte' },
+      { key: 'bgDim', label: '배경 어둡게', min: 0, max: 100, def: 0, needs: 'matte' },
+      { key: 'bgClean', label: '배경 톤 정리', min: 0, max: 100, def: 0, needs: 'matte' },
+    ],
+  },
+  {
+    id: 'studiolight',
+    tab: 'bg',
+    title: '스튜디오 조명',
+    hint: '인물 마스크 안에 부드러운 키 라이트와 가장자리 림 라이트를 더합니다',
+    sliders: [
+      { key: 'studioLight', label: '조명 강도', min: 0, max: 100, def: 0, needs: 'matte' },
+      choice('studioDir', '조명 방향', STUDIO_DIRECTIONS, 'matte'),
+    ],
+  },
+  {
+    id: 'body',
+    tab: 'body',
+    title: '체형',
+    hint: '포즈 랜드마크 메시 워프 · 포즈가 없으면 머리 크기만 얼굴 기준으로 적용합니다',
+    sliders: [
+      { key: 'headSize', label: '머리 크기', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
+      { key: 'shoulderLine', label: '어깨·승모근 라인', min: 0, max: 100, def: 0, warp: true, needs: 'pose' },
+      { key: 'waistSlim', label: '허리 슬림', min: 0, max: 100, def: 0, warp: true, needs: 'pose' },
+      { key: 'limbSlim', label: '팔·다리 라인', min: 0, max: 100, def: 0, warp: true, needs: 'pose' },
+    ],
+  },
+  {
+    id: 'clothes',
+    tab: 'body',
+    title: '의상',
+    hint: '의상 영역의 주름 그림자만 완화하고 원단 결은 남깁니다',
+    sliders: [
+      { key: 'clothesSmooth', label: '옷 주름 펴기', min: 0, max: 100, def: 0, needs: 'matte' },
     ],
   },
   {
@@ -101,10 +184,30 @@ export const PARAM_KEYS = ALL_SLIDERS.map((s) => s.key);
 
 export const PARAM_META = Object.fromEntries(ALL_SLIDERS.map((s) => [s.key, s]));
 
+/** Panel tabs, in display order. */
+export const PANEL_TABS = [
+  { id: 'face', label: '인물' },
+  { id: 'bg', label: '배경' },
+  { id: 'body', label: '체형' },
+  { id: 'grade', label: '색감' },
+  { id: 'presets', label: '프리셋' },
+];
+
+/** Photo-wide tone keys (kept as a stable list for presets/compat). */
 export const GRADE_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'temperature',
   'tint', 'saturation', 'clarity', 'vignette', 'grain'];
 
-export const FACE_KEYS = PARAM_KEYS.filter((k) => !GRADE_KEYS.includes(k));
+const PHOTO_TABS = new Set(['bg', 'body']);
+
+/** Every photo-wide key: tone + background/light + body/clothes. */
+export const GLOBAL_KEYS = [
+  ...GRADE_KEYS,
+  ...ALL_SLIDERS.filter((s) => PHOTO_TABS.has(s.tab)).map((s) => s.key),
+];
+
+export const FACE_KEYS = PARAM_KEYS.filter((k) => !GLOBAL_KEYS.includes(k));
+
+export const WARP_KEYS = ALL_SLIDERS.filter((s) => s.warp).map((s) => s.key);
 
 export const DEFAULT_PARAMS = Object.freeze(
   Object.fromEntries(ALL_SLIDERS.map((s) => [s.key, s.def])),
@@ -114,11 +217,16 @@ export function defaultParams() {
   return { ...DEFAULT_PARAMS };
 }
 
+export function isChoice(key) {
+  return PARAM_META[key]?.kind === 'choice';
+}
+
 export function clampValue(key, value) {
   const meta = PARAM_META[key];
   const num = Number(value);
   if (!meta || !Number.isFinite(num)) return DEFAULT_PARAMS[key] ?? 0;
-  return Math.min(meta.max, Math.max(meta.min, num));
+  const rounded = meta.kind === 'choice' ? Math.round(num) : num;
+  return Math.min(meta.max, Math.max(meta.min, rounded));
 }
 
 /** Merge a partial patch into defaults, clamping every value. */
@@ -137,10 +245,17 @@ export function pickFaceParams(params = {}) {
   return out;
 }
 
-/** Global (grade) subset of a parameter set — shared by every person in the photo. */
+/** Global (photo-wide) tone subset of a parameter set. */
 export function pickGradeParams(params = {}) {
   const out = {};
   for (const key of GRADE_KEYS) out[key] = clampValue(key, params[key] ?? DEFAULT_PARAMS[key]);
+  return out;
+}
+
+/** Every photo-wide value (tone + background + light + body). */
+export function pickGlobalParams(params = {}) {
+  const out = {};
+  for (const key of GLOBAL_KEYS) out[key] = clampValue(key, params[key] ?? DEFAULT_PARAMS[key]);
   return out;
 }
 
@@ -199,6 +314,14 @@ export function deserializeParams(text) {
 export function describeParams(params) {
   const changed = PARAM_KEYS
     .filter((k) => (params?.[k] ?? DEFAULT_PARAMS[k]) !== DEFAULT_PARAMS[k])
-    .map((k) => `${PARAM_META[k].label} ${params[k] > DEFAULT_PARAMS[k] ? '+' : ''}${params[k]}`);
+    .map((k) => {
+      const meta = PARAM_META[k];
+      const value = params[k];
+      if (meta.kind === 'choice') {
+        const label = meta.choices.find((c) => c.value === value)?.label || String(value);
+        return `${meta.label} ${label}`;
+      }
+      return `${meta.label} ${value > DEFAULT_PARAMS[k] ? '+' : ''}${value}`;
+    });
   return changed.length ? changed.join(', ') : '변경 없음';
 }
