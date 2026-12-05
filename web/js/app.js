@@ -9,7 +9,7 @@
 import { XynxPixRenderer, buildUniforms, buildFaceUniforms } from './gl/renderer.js';
 import { buildWarpSplats, buildWarpMesh } from './core/warp.js';
 import {
-  normalizeParams, defaultParams, DEFAULT_PARAMS, PARAM_META, SLIDER_GROUPS,
+  normalizeParams, defaultParams, PARAM_META, SLIDER_GROUPS,
   changedCount, FACE_KEYS, pickFaceParams, mergeFaceParams,
 } from './core/adjustments.js';
 import { createDocumentHistory } from './core/history.js';
